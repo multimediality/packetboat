@@ -18,6 +18,7 @@ import {
   historyPush,
   historyTarget,
   isRootPath,
+  clampSize,
 } from "./util.js";
 
 // Guard the Tauri API so the shell still renders outside a Tauri window
@@ -3960,6 +3961,8 @@ const settings = {
   updateCheckEnabled: true,
   updateInterval: "launch",
   lastUpdateCheck: 0,
+  // Sizes of the user-resizable regions (see the Layout section below).
+  layout: {},
 };
 
 function loadSettings() {
@@ -3969,6 +3972,7 @@ function loadSettings() {
     /* ignore */
   }
   applyTheme(settings.theme);
+  applyLayout();
   applyPanelVisibility();
   applyCloseToTray();
   applyTransferLimits();
@@ -4014,6 +4018,176 @@ function saveSettings() {
   }
 }
 
+// ---- Layout (user-resizable regions) ----
+// Each splitter (`.splitter[data-split]` in index.html) owns one saved value:
+// the log and queue heights in px, and the local/remote split and each pane's
+// tree height as a fraction, so those two scale with the window.
+const LAYOUT = {
+  log: { def: 150, min: 60, max: 2000 },
+  queue: { def: 200, min: 80, max: 2000 },
+  panes: { def: 0.5, min: 0.15, max: 0.85 },
+  "tree-local": { def: 0.38, min: 0.08, max: 0.85 },
+  "tree-remote": { def: 0.38, min: 0.08, max: 0.85 },
+};
+const MIN_PANES_H = 260; // what the log/queue must leave for the file panes
+const MIN_PANE_W = 220;
+const MIN_TREE_H = 64;
+const MIN_LIST_H = 96;
+
+function layoutValue(key) {
+  const spec = LAYOUT[key];
+  const saved = settings.layout && typeof settings.layout === "object" ? settings.layout[key] : undefined;
+  return clampSize(saved, spec.min, spec.max, spec.def);
+}
+
+// Push the saved sizes into the CSS variables the stylesheet reads.
+function applyLayout() {
+  const app = document.querySelector(".app");
+  app.style.setProperty("--log-h", `${layoutValue("log")}px`);
+  app.style.setProperty("--queue-h", `${layoutValue("queue")}px`);
+  const split = layoutValue("panes");
+  const panes = document.querySelector(".panes");
+  panes.style.setProperty("--pane-l", `${split}fr`);
+  panes.style.setProperty("--pane-r", `${1 - split}fr`);
+  for (const side of ["local", "remote"]) {
+    document
+      .getElementById(`pane-${side}`)
+      .style.setProperty("--tree-h", `${layoutValue(`tree-${side}`) * 100}%`);
+  }
+}
+
+function setLayout(key, value) {
+  if (!settings.layout || typeof settings.layout !== "object") settings.layout = {};
+  settings.layout[key] = value;
+  applyLayout();
+}
+
+// Measure the region behind splitter `key` as it is now and return a function
+// that resizes it by a pointer delta from that starting point. Limits are
+// taken from the live layout, so a region can't be dragged far enough to
+// squeeze its neighbour out of existence.
+function beginResize(key) {
+  const panes = document.querySelector(".panes");
+  if (key === "log" || key === "queue") {
+    const region = key === "log" ? el.logpanel : document.getElementById("queue");
+    const start = region.offsetHeight;
+    const max = start + panes.offsetHeight - MIN_PANES_H;
+    const sign = key === "log" ? 1 : -1; // the queue's handle is on its top edge
+    return (dx, dy) => setLayout(key, Math.round(clampSize(start + sign * dy, LAYOUT[key].min, max)));
+  }
+  if (key === "panes") {
+    const local = document.getElementById("pane-local");
+    const remote = document.getElementById("pane-remote");
+    const start = local.offsetWidth;
+    const total = start + remote.offsetWidth;
+    return (dx) => setLayout(key, clampSize(start + dx, MIN_PANE_W, total - MIN_PANE_W) / total);
+  }
+  const pane = document.getElementById(key === "tree-local" ? "pane-local" : "pane-remote");
+  const tree = pane.querySelector(".tree");
+  const start = tree.offsetHeight;
+  const room = start + pane.querySelector(".list").offsetHeight;
+  return (dx, dy) =>
+    setLayout(key, clampSize(start + dy, MIN_TREE_H, room - MIN_LIST_H) / pane.clientHeight);
+}
+
+// Put every region back to its default size.
+function resetLayout() {
+  settings.layout = {};
+  applyLayout();
+  saveSettings();
+}
+
+// Give the first side of splitter `key` the share `ratio` of the room the two
+// sides have between them (0.5 = even): the local pane's share of the width,
+// or a pane's folder tree's share of the tree + file list height.
+function splitAt(key, ratio) {
+  if (key === "panes") {
+    setLayout(key, ratio);
+  } else {
+    const pane = document.getElementById(key === "tree-local" ? "pane-local" : "pane-remote");
+    const room = pane.querySelector(".tree").offsetHeight + pane.querySelector(".list").offsetHeight;
+    setLayout(key, clampSize(room * ratio, MIN_TREE_H, room - MIN_LIST_H) / pane.clientHeight);
+  }
+  saveSettings();
+}
+
+// Right-click menu for a splitter.
+function showSplitterMenu(x, y, key) {
+  const items = [];
+  if (key === "panes") {
+    items.push({ label: "Split panes evenly", action: () => splitAt(key, 0.5) });
+  } else {
+    if (key !== "log" && key !== "queue") {
+      items.push(
+        { label: "Split folders and files evenly", action: () => splitAt(key, 0.5) },
+        { label: "Folders 25% / files 75%", action: () => splitAt(key, 0.25) },
+      );
+    }
+    items.push({
+      label: "Reset to default size",
+      action: () => {
+        setLayout(key, LAYOUT[key].def);
+        saveSettings();
+      },
+    });
+  }
+  items.push({ sep: true }, { label: "Reset whole layout", action: resetLayout });
+  showMenu(x, y, items);
+}
+
+function wireSplitters() {
+  for (const handle of document.querySelectorAll(".splitter[data-split]")) {
+    const key = handle.dataset.split;
+    const vertical = handle.classList.contains("splitter-v");
+
+    handle.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      showSplitterMenu(e.clientX, e.clientY, key);
+    });
+
+    handle.addEventListener("pointerdown", (down) => {
+      if (down.button !== 0) return;
+      down.preventDefault();
+      const resize = beginResize(key);
+      const bodyClass = vertical ? "resizing-col" : "resizing-row";
+      handle.setPointerCapture(down.pointerId);
+      handle.classList.add("dragging");
+      document.body.classList.add(bodyClass);
+      const move = (e) => resize(e.clientX - down.clientX, e.clientY - down.clientY);
+      const end = () => {
+        handle.removeEventListener("pointermove", move);
+        handle.removeEventListener("pointerup", end);
+        handle.removeEventListener("pointercancel", end);
+        handle.classList.remove("dragging");
+        document.body.classList.remove(bodyClass);
+        saveSettings();
+      };
+      handle.addEventListener("pointermove", move);
+      handle.addEventListener("pointerup", end);
+      handle.addEventListener("pointercancel", end);
+    });
+
+    // Double-click puts the region back to its default size.
+    handle.addEventListener("dblclick", () => {
+      setLayout(key, LAYOUT[key].def);
+      saveSettings();
+    });
+
+    // Arrow keys nudge a focused splitter (Shift for a bigger step).
+    handle.addEventListener("keydown", (e) => {
+      if (e.altKey || e.ctrlKey || e.metaKey) return; // Alt+arrows = pane history
+      const step = e.shiftKey ? 48 : 12;
+      const d = vertical
+        ? { ArrowLeft: -step, ArrowRight: step }[e.key]
+        : { ArrowUp: -step, ArrowDown: step }[e.key];
+      if (!d) return;
+      e.preventDefault();
+      beginResize(key)(d, d);
+      saveSettings();
+    });
+  }
+}
+
 function applyTheme(theme) {
   const resolved =
     theme === "system"
@@ -4025,6 +4199,7 @@ function applyTheme(theme) {
 }
 
 function openSettings() {
+  document.getElementById("reset-layout-note").textContent = "";
   el.setTheme.value = settings.theme;
   el.setOnConnect.value = settings.onConnect;
   el.setShowLog.checked = settings.showLog;
@@ -4210,6 +4385,7 @@ function wireEvents() {
     refresh("remote");
   });
   document.getElementById("tool-stop").addEventListener("click", stopAllActivity);
+  wireSplitters();
   document.getElementById("tool-log").addEventListener("click", () => {
     settings.showLog = !settings.showLog;
     saveSettings();
@@ -4254,6 +4430,10 @@ function wireEvents() {
     settings.closeToTray = el.setCloseToTray.checked;
     saveSettings();
     applyCloseToTray();
+  });
+  document.getElementById("set-reset-layout").addEventListener("click", () => {
+    resetLayout();
+    document.getElementById("reset-layout-note").textContent = "Layout reset to defaults.";
   });
   el.setNotifications.addEventListener("change", () => {
     settings.notifications = el.setNotifications.checked;

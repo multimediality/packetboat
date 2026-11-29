@@ -146,3 +146,11 @@ export function isRootPath(path) {
   if (/^[A-Za-z]:[/\\]*$/.test(path)) return true;
   return /^\\\\[^\\/]+[\\/]+[^\\/]+[\\/]*$/.test(path);
 }
+
+// Clamp a resizable region's size to [min, max]. When the window is too small
+// to honour both (max < min) the minimum wins; a non-numeric size falls back
+// to `fallback` (itself clamped).
+export function clampSize(value, min, max, fallback = min) {
+  const v = Number.isFinite(value) ? value : fallback;
+  return Math.max(min, Math.min(max, v));
+}

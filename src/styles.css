@@ -595,8 +595,9 @@ input[type="number"]::-webkit-inner-spin-button {
 /* ---------- Panes ---------- */
 .panes {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 12px;
+  /* The middle track is the splitter; main.js sets --pane-l / --pane-r (in fr)
+     from the saved layout. */
+  grid-template-columns: minmax(0, var(--pane-l, 1fr)) 14px minmax(0, var(--pane-r, 1fr));
   padding: 12px;
   min-height: 0;
 }
@@ -642,9 +643,86 @@ input[type="number"]::-webkit-inner-spin-button {
   padding: 5px 9px;
 }
 
+/* ---------- Splitters (user-resizable regions) ---------- */
+.splitter {
+  flex: none;
+  position: relative;
+  touch-action: none;
+  outline: none;
+}
+
+.splitter-h {
+  height: 10px;
+  cursor: row-resize;
+}
+
+.splitter-v {
+  cursor: col-resize;
+}
+
+/* The grip: a short row of dots in the middle of the strip, always visible so
+   the edge reads as a drag handle (a solid bar looked like a scrollbar). */
+.splitter::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  --grip: var(--muted);
+  background-image: radial-gradient(circle, var(--grip) 1.5px, transparent 2px);
+  background-size: 7px 7px;
+  opacity: 0.7;
+  transition: opacity 0.12s ease;
+}
+
+/* Five dots, 7px apart. */
+.splitter-h::before {
+  width: 35px;
+  height: 7px;
+  margin: -3.5px 0 0 -17.5px;
+}
+
+.splitter-v::before {
+  width: 7px;
+  height: 35px;
+  margin: -17.5px 0 0 -3.5px;
+}
+
+.splitter:hover::before,
+.splitter:focus-visible::before,
+.splitter.dragging::before {
+  --grip: var(--accent);
+  opacity: 1;
+}
+
+/* A faint accent wash over the whole strip on hover / drag / focus. */
+.splitter::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.splitter:hover::after,
+.splitter:focus-visible::after,
+.splitter.dragging::after {
+  opacity: 0.14;
+}
+
+body.resizing-row,
+body.resizing-row * {
+  cursor: row-resize !important;
+}
+
+body.resizing-col,
+body.resizing-col * {
+  cursor: col-resize !important;
+}
+
 /* ---------- Folder tree ---------- */
 .tree {
-  flex: 0 0 38%;
+  flex: 0 0 var(--tree-h, 38%);
   min-height: 64px;
   overflow: auto;
   padding: 4px 0;
@@ -967,7 +1045,9 @@ input[type="number"]::-webkit-inner-spin-button {
   flex-direction: column;
   /* Fixed (not max) height so the panel stays a constant size as it fills —
      entries scroll within it rather than growing the panel. */
-  height: 150px;
+  height: var(--log-h, 150px);
+  /* A height saved in a tall window mustn't swallow the panes in a short one. */
+  max-height: 35vh;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
@@ -1199,7 +1279,8 @@ input[type="number"]::-webkit-inner-spin-button {
   display: none;
 }
 
-/* Updates tab: manual "Check now" row + inline status. */
+/* Updates tab: manual "Check now" row + inline status (the General tab's
+   "Reset layout" row shares it). */
 .update-check-row {
   display: flex;
   align-items: center;
@@ -1270,7 +1351,8 @@ input[type="number"]::-webkit-inner-spin-button {
   display: flex;
   flex-direction: column;
   /* Fixed height so the queue stays a constant size as rows fill (they scroll). */
-  height: 200px;
+  height: var(--queue-h, 200px);
+  max-height: 35vh;
   background: var(--surface-2);
   border-top: 1px solid var(--border);
 }

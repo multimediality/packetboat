@@ -40,7 +40,10 @@ macOS, and Linux.
   its own local + remote folder). **Multi-select** (click / Ctrl / Shift / marquee
   drag) and **type-ahead** (type a name to jump to it). Per-pane **back / forward**
   history (mouse side buttons or Alt+←/→) and a `..` row to go up. Optional
-  **synchronized browsing** mirrors navigation between the two panes.
+  **synchronized browsing** mirrors navigation between the two panes. The message
+  log, both panes, each tree / file list and the queue are **resizable** — drag
+  the grip on the edge between them (double-click to reset, right-click to split
+  evenly); sizes are remembered, and Settings has a **Reset layout** button.
 - **Transfers** — a queue that **streams** with live per-file progress (no
   whole-file buffering), running **several at once** (configurable, with per-site
   connection pooling for FTP). Drag-and-drop between panes, onto folders, and

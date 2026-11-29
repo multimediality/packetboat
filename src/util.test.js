@@ -18,6 +18,7 @@ import {
   historyPush,
   historyTarget,
   isRootPath,
+  clampSize,
 } from "./util.js";
 
 test("joinPath collapses a trailing separator on the base", () => {
@@ -154,4 +155,13 @@ test("isRootPath spots roots on each path style", () => {
   for (const p of ["/home", "/home/", "C:\\Users", "\\\\nas\\share\\dir", "relative"]) {
     assert.equal(isRootPath(p), false, p);
   }
+});
+
+test("clampSize keeps a size in range, minimum winning when max < min", () => {
+  assert.equal(clampSize(120, 60, 400), 120);
+  assert.equal(clampSize(10, 60, 400), 60);
+  assert.equal(clampSize(900, 60, 400), 400);
+  assert.equal(clampSize(120, 60, 40), 60); // window too small for both
+  assert.equal(clampSize(NaN, 60, 400, 150), 150);
+  assert.equal(clampSize(undefined, 0.15, 0.85, 2), 0.85);
 });

@@ -91,6 +91,7 @@
           <button class="btn-link" id="log-clear">Clear</button>
         </div>
         <div class="log-list" id="log-list"></div>
+        <div class="splitter splitter-h" data-split="log" role="separator" aria-orientation="horizontal" aria-label="Resize message log" tabindex="0"></div>
       </section>
 
       <!-- Connection tabs (one per open remote connection) -->
@@ -109,6 +110,7 @@
             <input class="path" id="path-local" spellcheck="false" placeholder="/" />
           </div>
           <div class="tree" id="tree-local"></div>
+          <div class="splitter splitter-h" data-split="tree-local" role="separator" aria-orientation="horizontal" aria-label="Resize local folder tree" tabindex="0"></div>
           <div class="list">
             <div class="list-head">
               <span class="cell name" data-key="name">Name</span>
@@ -118,6 +120,8 @@
             <div class="list-body" id="body-local"></div>
           </div>
         </section>
+
+        <div class="splitter splitter-v" data-split="panes" role="separator" aria-orientation="vertical" aria-label="Resize local and remote panes" tabindex="0"></div>
 
         <!-- Remote -->
         <section class="pane" id="pane-remote">
@@ -130,6 +134,7 @@
             <input class="path" id="path-remote" spellcheck="false" placeholder="not connected" disabled />
           </div>
           <div class="tree" id="tree-remote"></div>
+          <div class="splitter splitter-h" data-split="tree-remote" role="separator" aria-orientation="horizontal" aria-label="Resize remote folder tree" tabindex="0"></div>
           <div class="list">
             <div class="list-head">
               <span class="cell name" data-key="name">Name</span>
@@ -158,6 +163,7 @@
 
       <!-- Transfer queue -->
       <section class="queue" id="queue" hidden>
+        <div class="splitter splitter-h" data-split="queue" role="separator" aria-orientation="horizontal" aria-label="Resize transfer queue" tabindex="0"></div>
         <div class="queue-head">
           <div class="queue-tabs">
             <button class="q-tab active" data-tab="active">Queued <span class="q-count" id="count-active">0</span></button>
@@ -391,6 +397,15 @@
             <p class="hint">
               Notify when the transfer queue finishes while Packetboat is in the
               background.
+            </p>
+            <div class="update-check-row">
+              <button type="button" class="btn" id="set-reset-layout">Reset layout</button>
+              <span class="update-last" id="reset-layout-note"></span>
+            </div>
+            <p class="hint">
+              Restores the default sizes of the message log, the local and remote
+              panes, the folder trees and the transfer queue. You can also right-click
+              the edge between two areas.
             </p>
           </section>
           <section class="settings-section" data-settings-section="transfers" hidden>
