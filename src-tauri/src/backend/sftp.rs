@@ -241,6 +241,12 @@ impl StorageBackend for SftpBackend {
         BackendKind::Sftp
     }
 
+    async fn link_lost(&self) -> bool {
+        // russh closes the handle once keepalives go unanswered (or the server
+        // hangs up); a reconnect swaps in a fresh session, clearing this.
+        self.session().await.is_closed().await
+    }
+
     async fn list(&self, path: &str) -> BackendResult<Vec<Entry>> {
         let dir = with_reconnect!(
             self,

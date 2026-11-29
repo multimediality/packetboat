@@ -490,65 +490,40 @@ fn set_transfer_limits(state: State<'_, AppState>, max: usize, downloads: usize,
     state.transfers.set_limits(max, downloads, uploads, sftp);
 }
 
-/// Metadata for [`put_bytes`], carried in a base64-encoded JSON `x-pb-meta`
-/// header so the file bytes can travel as a raw IPC body instead of JSON.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PutBytesMeta {
-    #[serde(default)]
-    id: u32,
-    /// "local" or "remote".
-    side: String,
-    dir: String,
-    name: String,
-}
-
-/// Write raw bytes to `dir`/`name` on the given side ("local" or "remote").
-/// Used for external drops (files dragged from the OS file manager), where the
-/// source path isn't available so the content is sent directly.
-///
-/// The file bytes arrive in the raw IPC body (`InvokeBody::Raw`) rather than a
-/// JSON number-array — a large file encoded as JSON numbers peaks at several
-/// times its size in memory. The small routing metadata rides in a
-/// base64-encoded JSON `x-pb-meta` header.
+/// Describe local paths dropped onto the window from the OS file manager.
+/// Native drag-drop hands the frontend real paths (not file contents), so each
+/// one becomes an ordinary local entry and rides the transfer engine like a
+/// file picked in the local pane — streaming, progress, resume, cancel.
+/// Paths that can't be read (or have no file name, like a drive root) are
+/// skipped rather than failing the whole drop.
 #[tauri::command]
-async fn put_bytes(
-    state: State<'_, AppState>,
-    request: tauri::ipc::Request<'_>,
-) -> BackendResult<()> {
-    use base64::Engine;
-    let meta_b64 = request
-        .headers()
-        .get("x-pb-meta")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| BackendError::Other("missing upload metadata".into()))?;
-    let meta_json = base64::engine::general_purpose::STANDARD
-        .decode(meta_b64)
-        .map_err(|e| BackendError::Other(format!("bad upload metadata: {e}")))?;
-    let meta: PutBytesMeta = serde_json::from_slice(&meta_json)
-        .map_err(|e| BackendError::Other(format!("bad upload metadata: {e}")))?;
-
-    let data: &[u8] = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.as_slice(),
-        tauri::ipc::InvokeBody::Json(_) => {
-            return Err(BackendError::Other("upload expects raw bytes".into()))
-        }
-    };
-
-    safe_component(&meta.name)?;
-    let (backend, path): (Arc<dyn StorageBackend>, String) = if meta.side == "remote" {
-        (
-            remote_backend(&state, meta.id).await?,
-            format!("{}/{}", meta.dir.trim_end_matches('/'), meta.name),
-        )
-    } else {
-        let path = std::path::Path::new(&meta.dir)
-            .join(&meta.name)
-            .to_string_lossy()
-            .into_owned();
-        (Arc::new(LocalBackend), path)
-    };
-    backend.write_file(&path, data).await
+async fn stat_local(paths: Vec<String>) -> Vec<Entry> {
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        let p = std::path::Path::new(&path);
+        let Some(name) = p.file_name() else { continue };
+        // Follows symlinks: a dropped link transfers what it points at.
+        let Ok(meta) = tokio::fs::metadata(p).await else {
+            continue;
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        out.push(Entry {
+            name: name.to_string_lossy().into_owned(),
+            kind: if meta.is_dir() {
+                EntryKind::Dir
+            } else {
+                EntryKind::File
+            },
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            modified,
+            path,
+        });
+    }
+    out
 }
 
 // ---- File operations: local ----
@@ -1013,6 +988,62 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Event telling the frontend a connection's link went dead (or came back),
+/// so the tab can say so before the user's next action runs into it.
+const CONN_EVENT: &str = "connection://state";
+
+/// How often the watcher asks each backend whether its link is still up.
+const LINK_POLL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long one backend gets to answer. The check is meant to be instant, but
+/// SFTP's waits on the session lock, which a reconnect holds for the whole
+/// connection attempt — without a bound, one unreachable server would stall
+/// the checks for every other tab.
+const LINK_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+#[derive(Clone, Serialize)]
+struct ConnState {
+    id: u32,
+    lost: bool,
+}
+
+/// Poll every live connection's [`StorageBackend::link_lost`] and emit
+/// [`CONN_EVENT`] when the answer changes. The check is passive (no network
+/// traffic): SFTP reports what its keepalives already found out. A dead link
+/// is still reconnected lazily by the next operation, which flips it back.
+fn spawn_link_watcher(app: AppHandle, connections: Connections) {
+    tauri::async_runtime::spawn(async move {
+        let mut lost: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        loop {
+            tokio::time::sleep(LINK_POLL).await;
+            let live: Vec<(u32, Arc<dyn StorageBackend>)> = connections
+                .lock()
+                .await
+                .iter()
+                .map(|(id, b)| (*id, b.clone()))
+                .collect();
+            lost.retain(|id| live.iter().any(|(i, _)| i == id));
+            for (id, backend) in live {
+                // No answer in time (mid-reconnect): leave this one as it was.
+                let Ok(is_lost) =
+                    tokio::time::timeout(LINK_CHECK_TIMEOUT, backend.link_lost()).await
+                else {
+                    continue;
+                };
+                if is_lost == lost.contains(&id) {
+                    continue;
+                }
+                if is_lost {
+                    lost.insert(id);
+                } else {
+                    lost.remove(&id);
+                }
+                let _ = app.emit(CONN_EVENT, ConnState { id, lost: is_lost });
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
@@ -1045,6 +1076,7 @@ pub fn run() {
         .setup(|app| {
             let connections: Connections = Arc::new(Mutex::new(HashMap::new()));
             let transfers = TransferManager::start(app.handle().clone(), connections.clone());
+            spawn_link_watcher(app.handle().clone(), connections.clone());
             app.manage(AppState {
                 connections,
                 next_id: AtomicU32::new(1),
@@ -1100,7 +1132,7 @@ pub fn run() {
             enqueue_transfer,
             cancel_transfer,
             set_transfer_limits,
-            put_bytes,
+            stat_local,
             local_mkdir,
             local_remove,
             local_rename,

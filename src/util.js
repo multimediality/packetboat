@@ -110,3 +110,39 @@ export function entryComparator(key, dir = 1) {
     return dir * (cmp < 0 ? -1 : cmp > 0 ? 1 : 0);
   };
 }
+
+// ---- Per-pane navigation history (mouse back/forward, Alt+Left/Right) ----
+// A history is { stack: [path…], index } — `index` points at the current path.
+
+export function newHistory() {
+  return { stack: [], index: -1 };
+}
+
+// Record a normal (non-history) navigation to `path`: drops any forward
+// entries, like a browser. Re-visiting the current path (a refresh) is a no-op.
+// Capped at `max` entries, oldest dropped first.
+export function historyPush(h, path, max = 100) {
+  if (h.stack[h.index] === path) return;
+  h.stack.length = h.index + 1;
+  h.stack.push(path);
+  if (h.stack.length > max) h.stack.splice(0, h.stack.length - max);
+  h.index = h.stack.length - 1;
+}
+
+// The index `delta` steps away (-1 back, +1 forward), or -1 if there's nothing
+// there. Doesn't move — the caller sets `h.index` once the navigation succeeds,
+// so a failed listing doesn't strand the history on a folder that never opened.
+export function historyTarget(h, delta) {
+  const i = h.index + delta;
+  return i >= 0 && i < h.stack.length ? i : -1;
+}
+
+// Whether a directory path is a filesystem root with no parent to go up to:
+// "/" for POSIX and remote paths, a bare drive ("C:\", "C:") or UNC share
+// root ("\\server\share") on Windows.
+export function isRootPath(path) {
+  if (!path) return true;
+  if (/^[/\\]+$/.test(path)) return true;
+  if (/^[A-Za-z]:[/\\]*$/.test(path)) return true;
+  return /^\\\\[^\\/]+[\\/]+[^\\/]+[\\/]*$/.test(path);
+}

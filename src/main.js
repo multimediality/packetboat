@@ -14,6 +14,10 @@ import {
   joinUnder,
   normalizeOpRef,
   entryComparator,
+  newHistory,
+  historyPush,
+  historyTarget,
+  isRootPath,
 } from "./util.js";
 
 // Guard the Tauri API so the shell still renders outside a Tauri window
@@ -227,19 +231,133 @@ function updateSortIndicators(side) {
   });
 }
 
-// The file currently being dragged between panes, or null.
-let dragItems = null; // items being dragged between panes (the selection)
+// ---- Dragging rows between panes (pointer-based) ----
+// Native OS drag-drop is on (so drops from the file manager arrive as real
+// paths — see onNativeDrop), and on Windows that turns HTML5 drag events off in
+// the webview. So pane-to-pane drags are driven by plain mouse events instead:
+// press a row, move past a small threshold, release over the other pane.
+
+// The entries being dragged between panes (the selection), or null when no
+// drag is in progress.
+let dragItems = null;
+const DRAG_THRESHOLD = 5; // px of movement before a press becomes a drag
+
+// What a drag at viewport point (x, y) would drop into: a folder row or tree
+// node (that folder), else the pane's file list (its current folder). Null
+// over anything else — toolbars, the queue, an open dialog.
+function dropTargetAt(x, y) {
+  const hit = document.elementFromPoint(x, y);
+  const pane = hit && hit.closest(".pane");
+  if (!pane) return null;
+  const side = pane.id === "pane-local" ? "local" : "remote";
+  const node = hit.closest(".tree-node");
+  if (node && node._path) return { side, dir: node._path, el: node, cls: "drop-target" };
+  const row = hit.closest(".row.dir");
+  if (row && row._entry) return { side, dir: row._entry.path, el: row, cls: "drop-target" };
+  const list = hit.closest(".list");
+  if (list && state[side].path) return { side, dir: state[side].path, el: list, cls: "drop-active" };
+  return null;
+}
+
+// Highlight the current drop target (or clear it with null).
+let dropHighlight = null;
+function setDropHighlight(target) {
+  if (dropHighlight && (!target || dropHighlight.el !== target.el)) {
+    dropHighlight.el.classList.remove(dropHighlight.cls);
+  }
+  if (target) target.el.classList.add(target.cls);
+  dropHighlight = target;
+}
+
+// Watch a mouse press on `row` and turn it into a drag once it moves. Dropping
+// on the other pane transfers the selection there; Escape (or losing the
+// window) cancels.
+function armRowDrag(body, row, side, down) {
+  let ghost = null;
+  const onMove = (ev) => {
+    if (!dragItems) {
+      if (Math.hypot(ev.clientX - down.clientX, ev.clientY - down.clientY) < DRAG_THRESHOLD) return;
+      // Drag the whole selection if this row is part of it; otherwise the row
+      // becomes the selection.
+      if (!row.classList.contains("selected")) {
+        clearSelection(body);
+        row.classList.add("selected");
+        body._anchor = [...body.querySelectorAll(".row")].indexOf(row);
+      }
+      const rows = selectedRows(body).filter((r) => r._entry);
+      dragItems = rows.map((r) => r._entry);
+      rows.forEach((r) => r.classList.add("dragging"));
+      ghost = document.createElement("div");
+      ghost.className = "drag-ghost";
+      ghost.textContent = dragItems.length === 1 ? dragItems[0].name : `${dragItems.length} items`;
+      document.body.appendChild(ghost);
+    }
+    ghost.style.left = `${ev.clientX + 14}px`;
+    ghost.style.top = `${ev.clientY + 12}px`;
+    const target = dropTargetAt(ev.clientX, ev.clientY);
+    setDropHighlight(target && target.side !== side ? target : null);
+  };
+  const finish = (ev, drop) => {
+    document.removeEventListener("mousemove", onMove);
+    document.removeEventListener("mouseup", onUp);
+    document.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("blur", onCancel);
+    if (!dragItems) return; // a plain click — never became a drag
+    const items = dragItems;
+    dragItems = null;
+    if (ghost) ghost.remove();
+    setDropHighlight(null);
+    body.querySelectorAll(".row.dragging").forEach((r) => r.classList.remove("dragging"));
+    // Releasing over the row the drag started on would also fire its click,
+    // collapsing the selection — swallow that one click.
+    const swallow = (e) => e.stopPropagation();
+    window.addEventListener("click", swallow, { capture: true, once: true });
+    setTimeout(() => window.removeEventListener("click", swallow, { capture: true }), 0);
+    if (!drop) return;
+    const target = dropTargetAt(ev.clientX, ev.clientY);
+    if (target && target.side !== side) transferManyTo(items, side, target.side, target.dir);
+  };
+  const onUp = (ev) => {
+    if (ev.button === 0) finish(ev, true); // other buttons don't end the drag
+  };
+  const onCancel = (ev) => finish(ev, false);
+  const onKey = (ev) => {
+    if (ev.key !== "Escape" || !dragItems) return;
+    ev.stopPropagation();
+    finish(ev, false);
+  };
+  document.addEventListener("mousemove", onMove);
+  document.addEventListener("mouseup", onUp);
+  document.addEventListener("keydown", onKey, true);
+  window.addEventListener("blur", onCancel);
+}
+
+// The ".." row at the top of a listing: double-click to go up a folder. Not
+// an entry — it can't be selected, dragged, sorted or acted on.
+function makeUpRow(side) {
+  const row = document.createElement("div");
+  row.className = "row dir up-row";
+  row.title = "Up one level";
+  row.innerHTML =
+    `<span class="cell name">${ICONS.dir}<span class="label">..</span></span>` +
+    '<span class="cell size"></span><span class="cell date"></span>';
+  row.addEventListener("dblclick", () => goUp(side));
+  return row;
+}
 
 function renderList(body, entries, side) {
   body._entries = entries; // cached so setSort can re-render without re-listing
-  if (entries.length === 0) {
-    setPaneMessage(body, "This folder is empty.");
-    return;
-  }
   sortEntries(entries, side);
   body.innerHTML = "";
   body._anchor = null; // fresh listing → reset the shift-select pivot
   const frag = document.createDocumentFragment();
+  if (!isRootPath(state[side].path)) frag.appendChild(makeUpRow(side));
+  if (entries.length === 0) {
+    const msg = document.createElement("div");
+    msg.className = "pane-msg";
+    msg.textContent = "This folder is empty.";
+    frag.appendChild(msg);
+  }
   for (const e of entries) {
     const row = document.createElement("div");
     row.className = "row";
@@ -262,50 +380,11 @@ function renderList(body, entries, side) {
       }
     });
     // Any row can be dragged to the other pane to transfer it — folders go
-    // recursively (their whole subtree).
-    row.draggable = true;
-    row.addEventListener("dragstart", (ev) => {
-      // Drag the whole selection if this row is part of it; otherwise the drag
-      // becomes the selection.
-      if (!row.classList.contains("selected")) {
-        clearSelection(body);
-        row.classList.add("selected");
-        body._anchor = [...body.querySelectorAll(".row")].indexOf(row);
-      }
-      const rows = selectedRows(body);
-      dragItems = rows.map((r) => ({
-        side,
-        name: r._entry.name,
-        path: r._entry.path,
-        size: r._entry.size,
-        kind: r._entry.kind,
-      }));
-      rows.forEach((r) => r.classList.add("dragging"));
-      ev.dataTransfer.effectAllowed = "copy";
-      ev.dataTransfer.setData("text/plain", dragItems.map((d) => d.path).join("\n"));
+    // recursively (their whole subtree). Folder rows (and tree nodes) are
+    // drop targets too; dropTargetAt finds them by position.
+    row.addEventListener("mousedown", (ev) => {
+      if (ev.button === 0) armRowDrag(body, row, side, ev);
     });
-    row.addEventListener("dragend", () => {
-      dragItems = null;
-      body.querySelectorAll(".row.dragging").forEach((r) => r.classList.remove("dragging"));
-    });
-    if (navigable) {
-      // Folder rows are also drop targets — drop onto one to transfer into it.
-      row.addEventListener("dragover", (ev) => {
-        if (dropAccepts(ev, side)) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          ev.dataTransfer.dropEffect = "copy";
-          row.classList.add("drop-target");
-        }
-      });
-      row.addEventListener("dragleave", () => row.classList.remove("drop-target"));
-      row.addEventListener("drop", (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        row.classList.remove("drop-target");
-        handleDrop(ev, side, e.path);
-      });
-    }
     frag.appendChild(row);
   }
   body.appendChild(frag);
@@ -424,7 +503,7 @@ function setupMarquee(body) {
     band.style.top = `${y1 - rect.top + body.scrollTop}px`;
     band.style.width = `${x2 - x1}px`;
     band.style.height = `${y2 - y1}px`;
-    for (const r of body.querySelectorAll(".row")) {
+    for (const r of body.querySelectorAll(".row:not(.up-row)")) {
       const rr = r.getBoundingClientRect();
       const hit = rr.left < x2 && rr.right > x1 && rr.top < y2 && rr.bottom > y1;
       if (hit) r.classList.add("selected");
@@ -456,7 +535,45 @@ function setupMarquee(body) {
 }
 
 // ---- Navigation ----
-async function navigateLocal(path) {
+// Back/forward history, one per pane. The remote pane's lives on its tab (each
+// connection has its own trail); the local pane's does too while a tab is open,
+// since every tab browses its own local folder, with `baseHistory` covering
+// the no-connection case.
+const baseHistory = newHistory();
+function paneHistory(side) {
+  const tab = activeTab();
+  if (side === "remote") return tab ? tab.history.remote : null;
+  return tab ? tab.history.local : baseHistory;
+}
+
+// Record a finished navigation. `histIndex` is set when the navigation *was* a
+// back/forward step — then the history just moves to that entry.
+function noteNavigation(side, path, histIndex) {
+  const h = paneHistory(side);
+  if (!h) return;
+  if (histIndex != null && h.stack[histIndex] === path) h.index = histIndex;
+  else historyPush(h, path);
+}
+
+// Step a pane's history: -1 back, +1 forward. No-op at either end.
+function goHistory(side, delta) {
+  const h = paneHistory(side);
+  if (!h) return;
+  const i = historyTarget(h, delta);
+  if (i < 0) return;
+  if (side === "local") navigateLocal(h.stack[i], i);
+  else navigateRemote(h.stack[i], i);
+}
+
+// The pane a back/forward gesture applies to: the one under the mouse for a
+// mouse button, else the one holding keyboard focus (local by default).
+function paneSideOf(node) {
+  const pane = node && node.closest ? node.closest(".pane") : null;
+  if (!pane) return null;
+  return pane.id === "pane-local" ? "local" : "remote";
+}
+
+async function navigateLocal(path, histIndex = null) {
   const tabAtStart = activeTabId;
   setPaneMessage(el.bodyLocal, "Loading…");
   try {
@@ -465,6 +582,7 @@ async function navigateLocal(path) {
     // instead of writing it into the now-active tab (which would corrupt sync).
     if (tabAtStart !== activeTabId) return;
     state.local.path = path;
+    noteNavigation("local", path, histIndex);
     // Remember this tab's local folder so switching tabs restores it (each
     // connection browses its own local dir — important for synced browsing and
     // sites with a default local directory).
@@ -481,7 +599,7 @@ async function navigateLocal(path) {
   }
 }
 
-async function navigateRemote(path) {
+async function navigateRemote(path, histIndex = null) {
   if (!state.remote.connected) return;
   // Bind this navigation to the tab it started on, so a listing that finishes
   // after the user switched tabs is discarded rather than applied to (or run
@@ -493,6 +611,7 @@ async function navigateRemote(path) {
     noteRemoteResult(id, null);
     if (id !== activeTabId) return; // switched tabs mid-load — stale result
     state.remote.path = path;
+    noteNavigation("remote", path, histIndex);
     el.pathRemote.value = path;
     renderList(el.bodyRemote, entries, "remote");
     log(`Directory listing of ${path} — ${entries.length} item${entries.length === 1 ? "" : "s"}`);
@@ -818,21 +937,9 @@ function makeTreeRow(side, node, level) {
     if (side === "local") navigateLocal(node.path);
     else navigateRemote(node.path);
   });
-  // Drop a file onto this folder to transfer it into that folder.
-  row.addEventListener("dragover", (ev) => {
-    if (dropAccepts(ev, side)) {
-      ev.preventDefault();
-      ev.dataTransfer.dropEffect = "copy";
-      row.classList.add("drop-target");
-    }
-  });
-  row.addEventListener("dragleave", () => row.classList.remove("drop-target"));
-  row.addEventListener("drop", (ev) => {
-    ev.preventDefault();
-    ev.stopPropagation();
-    row.classList.remove("drop-target");
-    handleDrop(ev, side, node.path);
-  });
+  // A drop target: drop files onto this folder to transfer them into it
+  // (dropTargetAt reads the path off the node).
+  row._path = node.path;
   return row;
 }
 
@@ -975,14 +1082,16 @@ async function restoreTabPanes(tab) {
   }
 }
 
-function addTab(id, label, cloud = false, proto = "") {
+// `at` is the tab-bar position to insert at (a connection that replaces the
+// current one takes over its slot); by default the tab goes on the end.
+function addTab(id, label, cloud = false, proto = "", at = -1) {
   // `cloud` marks object-store backends (S3/B2/WebDAV) which can't resume
   // uploads (no append) — used to hide that option in the conflict prompt.
   // `proto` is the connect protocol ("sftp" / "ftp" / a cloud service) — SFTP
   // tabs get the wider drop-upload concurrency. `localPath` seeds from the
   // current local folder; the connect flow overrides it if the site has a
   // default local dir.
-  tabs.push({
+  const tab = {
     id,
     label,
     cloud,
@@ -990,7 +1099,11 @@ function addTab(id, label, cloud = false, proto = "") {
     remote: { path: null, connected: true },
     tree: freshTree(),
     localPath: state.local.path,
-  });
+    history: { local: newHistory(), remote: newHistory() },
+  };
+  if (state.local.path) historyPush(tab.history.local, state.local.path);
+  if (at >= 0 && at <= tabs.length) tabs.splice(at, 0, tab);
+  else tabs.push(tab);
   activateTab(id, false); // the caller navigates to the login dir
 }
 
@@ -1114,7 +1227,10 @@ async function doConnectWith({
       return false;
     }
   }
-  // Already connected? Honor the "when already connected" setting.
+  // Already connected? Honor the "when already connected" setting. A replaced
+  // connection's tab position is kept for the new one (`replaceAt`), so
+  // "replace" really reuses the current tab instead of opening one at the end.
+  let replaceAt = -1;
   if (tabs.length > 0) {
     let action = settings.onConnect;
     if (action === "ask") {
@@ -1126,7 +1242,10 @@ async function doConnectWith({
         saveSettings();
       }
     }
-    if (action === "replace") await closeTab(activeTabId);
+    if (action === "replace") {
+      replaceAt = tabs.findIndex((t) => t.id === activeTabId);
+      await closeTab(activeTabId);
+    }
   }
   const target = cloud ? CLOUD_SERVICES[service]?.label || service : host;
   el.connStatus.dataset.state = "busy";
@@ -1190,7 +1309,7 @@ async function doConnectWith({
         if (result.certPrompt) throw new Error("certificate still not trusted");
       }
     }
-    addTab(result.id, label || (cloud ? target : `${username || "anonymous"}@${host}`), cloud, protocol);
+    addTab(result.id, label || (cloud ? target : `${username || "anonymous"}@${host}`), cloud, protocol, replaceAt);
     log(`Connected to ${target}`, "success");
     await loadTreeRoots("remote");
     await navigateRemote(await resolveStartDir(result.id, remoteDir, result.home));
@@ -2650,21 +2769,21 @@ let prevActiveCount = 0;
 // Files transfer to the *other* pane's current directory: a local file goes
 // up to the remote, a remote file comes down to the local pane.
 async function transferEntry(entry, side) {
-  const dest = side === "local" ? "remote" : "local";
-  await transferTo(entry, side, dest, dest === "remote" ? state.remote.path : state.local.path);
+  await transferManyEntries([entry], side);
 }
 
 // ---- File-exists conflict handling ----
 // Short-lived cache of destination directory contents (name -> entry), so a
-// batch only lists each directory once. Cleared at the start of each transfer.
+// batch only lists each directory once. Cleared at the start of each batch
+// (batches run one at a time, so the cache only ever describes one connection).
 let conflictCache = new Map();
 
-async function dirEntries(side, dir) {
+async function dirEntries(side, dir, connId) {
   const key = `${side}:${dir}`;
   if (conflictCache.has(key)) return conflictCache.get(key);
   const map = new Map();
   try {
-    const args = side === "local" ? { path: dir } : { id: activeTabId, path: dir };
+    const args = side === "local" ? { path: dir } : { id: connId, path: dir };
     const entries = await invoke(side === "local" ? "list_local" : "list_remote", args);
     for (const e of entries) map.set(e.name, e);
   } catch (_) {
@@ -2702,8 +2821,8 @@ function sanitizeRelPath(rel) {
 // from that byte. `batch` groups related transfers (a folder tree, a multi-item
 // drop): the first conflict prompts with a "for this transfer" scope that
 // applies the answer to the rest of the batch, and Cancel aborts the batch
-// (abort:true, batch.aborted set for the caller's loop). `resumable` is
-// false for paths that can't resume (OS drag-drop via put_bytes).
+// (abort:true, batch.aborted set for the caller's loop). `connId` is the
+// connection the transfer belongs to (not necessarily the tab in front).
 // Conflict action chosen "for this session" (per direction). Shadows the saved
 // default without persisting — cleared on restart or when the default changes.
 const sessionConflict = { download: null, upload: null };
@@ -2717,7 +2836,7 @@ async function resolveConflict(
   srcModified,
   srcPath,
   batch = null,
-  resumable = true,
+  connId = activeTabId,
 ) {
   if (batch && batch.aborted) return { proceed: false, abort: true };
   let policy =
@@ -2725,14 +2844,14 @@ async function resolveConflict(
     sessionConflict[direction] ||
     (direction === "download" ? settings.conflictDownload : settings.conflictUpload);
   if (policy === "overwrite") return { proceed: true, name };
-  const dir = await dirEntries(destSide, destDir);
+  const dir = await dirEntries(destSide, destDir, connId);
   const target = dir.get(name);
   if (!target) return { proceed: true, name }; // no conflict
 
   // Resume needs an appendable destination: local always is; a remote is unless
-  // it's an object store (cloud upload). `resumable` is false for paths that
-  // can't resume at all (OS drag-drop, which re-sends whole files via put_bytes).
-  const canResume = resumable && (direction === "download" || !(activeTab() && activeTab().cloud));
+  // it's an object store (cloud upload).
+  const conn = tabs.find((t) => t.id === connId);
+  const canResume = direction === "download" || !(conn && conn.cloud);
 
   if (policy === "ask") {
     const choice = await promptConflict({ direction, name, destDir, srcSize, srcModified, srcPath, target, canResume, inBatch: !!batch });
@@ -2852,23 +2971,19 @@ function promptConflict({ direction, name, destDir, srcSize, srcModified, srcPat
   });
 }
 
-// Transfer `entry` from `sourceSide` into `destDir` on `destSide`. `batch`
-// (from a multi-item drop) shares one conflict answer across the drop.
-async function transferTo(entry, sourceSide, destSide, destDir, batch = null) {
+// Transfer `entry` from `sourceSide` into `destDir` on `destSide`, over
+// connection `connId`. `batch` (from a multi-item transfer) shares one conflict
+// answer across its items. Called by transferManyTo, which owns the batch.
+async function transferTo(entry, sourceSide, destSide, destDir, batch, connId) {
   if (sourceSide === destSide || !destDir) return;
-  if (destSide === "remote" && !state.remote.connected) {
-    setStatus("Connect to a server before uploading.", true);
-    return;
-  }
   if (entry.kind === "dir") {
-    await transferFolder(entry, sourceSide, destSide, destDir, batch);
+    await transferFolder(entry, sourceSide, destSide, destDir, batch, connId);
     return;
   }
   const direction = destSide === "remote" ? "upload" : "download";
   // Downloading to Windows: swap characters the local OS forbids in filenames
   // so the file can actually be written (e.g. "a:b?.log" → "a_b_.log").
   const destName = direction === "download" ? sanitizeLocalName(entry.name) : entry.name;
-  conflictCache.clear();
   const r = await resolveConflict(
     direction,
     destSide,
@@ -2878,6 +2993,7 @@ async function transferTo(entry, sourceSide, destSide, destDir, batch = null) {
     entry.modified,
     entry.path,
     batch,
+    connId,
   );
   if (!r.proceed) {
     if (r.abort) return; // batch cancelled — the caller's loop stops
@@ -2885,7 +3001,7 @@ async function transferTo(entry, sourceSide, destSide, destDir, batch = null) {
     log(`Skipped ${entry.name} — target already exists.`);
     return;
   }
-  await enqueue(direction, entry.path, destDir, r.name, entry.size, r.resumeOffset);
+  await enqueue(direction, entry.path, destDir, r.name, entry.size, r.resumeOffset, connId);
 }
 
 // Recursively transfer a folder: walk the source subtree once, recreate its
@@ -2894,8 +3010,9 @@ async function transferTo(entry, sourceSide, destSide, destDir, batch = null) {
 // its backend walk (cancel_tree) instead of letting it keep listing.
 let treeWalkId = 0;
 
-async function transferFolder(entry, sourceSide, destSide, destDir, batch = null) {
+async function transferFolder(entry, sourceSide, destSide, destDir, batch, connId) {
   batch = batch || {}; // a folder is a batch of its own even when dropped alone
+  const gen = stopGeneration; // Stop bumps this — quit queueing when it moves
   const direction = destSide === "remote" ? "upload" : "download";
   log(`Scanning folder ${entry.name}…`);
   // Recreate the destination directory tree as it streams in. entry.name is the
@@ -2906,7 +3023,7 @@ async function transferFolder(entry, sourceSide, destSide, destDir, batch = null
   const cleanRel = direction === "download" ? sanitizeRelPath : (s) => s;
   const mkdirCmd = destSide === "local" ? "local_mkdir" : "remote_mkdir";
   const destRoot = joinPath(destDir, clean(entry.name));
-  await safeMkdir(mkdirCmd, destDir, clean(entry.name));
+  await safeMkdir(mkdirCmd, destDir, clean(entry.name), connId);
 
   // The walk streams one batch per listed directory, so the first files start
   // transferring while deeper directories are still being scanned. Messages
@@ -2926,14 +3043,13 @@ async function transferFolder(entry, sourceSide, destSide, destDir, batch = null
       w();
     }
   };
-  invoke("list_tree", { side: sourceSide, id: activeTabId, path: entry.path, walkId, onBatch: chan }).catch(
+  invoke("list_tree", { side: sourceSide, id: connId, path: entry.path, walkId, onBatch: chan }).catch(
     (e) => chan.onmessage({ event: "error", message: String(e) }),
   );
 
   // Queue every file into its destination subdirectory, applying the file-exists
   // policy per file. On "ask", the first conflict prompts once with a
   // "for this transfer" scope covering the rest of the folder.
-  conflictCache.clear();
   let count = 0;
   let skipped = 0;
   for (;;) {
@@ -2944,6 +3060,9 @@ async function transferFolder(entry, sourceSide, destSide, destDir, batch = null
       log(`Could not read folder ${entry.name}: ${m.message}`, "error");
       break;
     }
+    // Stopped: the walk was cancelled, but listings it had already sent are
+    // still buffered here — don't queue those.
+    if (gen !== stopGeneration) break;
     // Each streamed batch is one directory's listing, so its dir entries are
     // all siblings (their parent was created when its own entry streamed in an
     // earlier batch) — create them with one pipelined mkdir_many instead of a
@@ -2954,19 +3073,20 @@ async function transferFolder(entry, sourceSide, destSide, destDir, batch = null
     if (dirEnts.length > 0) {
       const dirs = dirEnts.map((t) => [joinPath(destRoot, cleanRel(relParent(t.rel))), clean(relName(t.rel))]);
       try {
-        const made = await invoke("mkdir_many", { id: activeTabId ?? 0, side: destSide, dirs });
+        const made = await invoke("mkdir_many", { id: connId, side: destSide, dirs });
         made.forEach((ok, i) => {
           if (ok) conflictCache.set(`${destSide}:${joinPath(dirs[i][0], dirs[i][1])}`, new Map());
         });
       } catch (_) {
-        for (const [parent, name] of dirs) await safeMkdir(mkdirCmd, parent, name);
+        for (const [parent, name] of dirs) await safeMkdir(mkdirCmd, parent, name, connId);
       }
     }
     for (const t of m.entries) {
       if (t.kind === "dir") continue;
       const fileDestDir = joinPath(destRoot, cleanRel(relParent(t.rel)));
       const fileName = clean(relName(t.rel));
-      const r = await resolveConflict(direction, destSide, fileDestDir, fileName, t.size, t.modified, t.path, batch);
+      if (gen !== stopGeneration) break;
+      const r = await resolveConflict(direction, destSide, fileDestDir, fileName, t.size, t.modified, t.path, batch, connId);
       if (!r.proceed) {
         if (r.abort) {
           invoke("cancel_tree", { walkId }).catch(() => {});
@@ -2979,7 +3099,7 @@ async function transferFolder(entry, sourceSide, destSide, destDir, batch = null
         skipped++;
         continue;
       }
-      await enqueue(direction, t.path, fileDestDir, r.name, t.size, r.resumeOffset);
+      await enqueue(direction, t.path, fileDestDir, r.name, t.size, r.resumeOffset, connId);
       count++;
     }
   }
@@ -2988,390 +3108,167 @@ async function transferFolder(entry, sourceSide, destSide, destDir, batch = null
   const skipNote = skipped ? ` (${skipped} skipped)` : "";
   if (count === 0 && skipped === 0) log(`${entry.name} has no files to transfer.`);
   else log(`Queued ${count} file${count === 1 ? "" : "s"} from ${entry.name}${skipNote}.`, "success");
-  refresh(destSide);
+  refreshAfterTransfer(destSide, connId);
 }
 
-async function safeMkdir(cmd, parent, name) {
+async function safeMkdir(cmd, parent, name, connId) {
   try {
-    await invoke(cmd, { id: activeTabId, parent, name });
+    await invoke(cmd, { id: connId, parent, name });
   } catch (_) {
     // Already exists (re-transfer) or a benign race — the file step will
     // surface any real problem.
   }
 }
 
-// Cap on drag-imported file size. The bytes travel in one raw IPC body and are
-// buffered once in memory, so a bound is kept (unbounded streaming of OS drops
-// would require Tauri's native drag-drop to expose the real file path).
-const MAX_DRAG_IMPORT_BYTES = 250 * 1024 * 1024;
-
-// Base64-encode a small object as UTF-8 JSON, for the x-pb-meta upload header.
-function encodeMeta(obj) {
-  const bytes = new TextEncoder().encode(JSON.stringify(obj));
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin);
-}
-
-// Path helpers for building destination paths. Joining with "/" is fine for
-// remote (POSIX) and for local on Windows (the backend normalizes separators).
-// Import OS files (dragged in from the file manager) by sending their bytes —
-// the webview can't see their real path, only their content. `items` is
-// [{ file, dir }]: each File with its destination directory (folder drops
-// spread a tree across subdirectories; plain drops all share `destDir`).
-async function importExternalFiles(items, destSide, destDir) {
-  if (!destDir) return;
-  if (destSide === "remote" && !state.remote.connected) {
-    setStatus("Connect to a server before uploading.", true);
-    return;
-  }
-  const direction = destSide === "remote" ? "upload" : "download";
-  const batch = items.length > 1 ? {} : null;
-  // Cap concurrent uploads: SFTP gets its own (wider) limit since it
-  // multiplexes one session; FTP/cloud use the general cap. The limit is read
-  // live — and parked workers are re-woken via externalImportPoke — so a
-  // mid-run settings change takes effect immediately. The limiter also bounds
-  // memory: a file's bytes are only read once it holds a slot.
-  const limitNow = () => {
-    const sftp = destSide === "remote" && activeTab()?.proto === "sftp";
-    return sftp
-      ? clampInt(settings.maxTransfersSftp, 1, 10, 4)
-      : clampInt(settings.maxTransfers, 1, 10, 2);
-  };
-  let inFlight = 0;
-  const slotWaiters = [];
-  const uploads = [];
-  let queued = 0;
-  externalImportPoke = () => slotWaiters.splice(0).forEach((w) => w());
-  const runLimited = async (fn) => {
-    while (inFlight >= limitNow()) await new Promise((res) => slotWaiters.push(res));
-    inFlight++;
-    try {
-      return await fn();
-    } finally {
-      inFlight--;
-      const w = slotWaiters.shift();
-      if (w) w();
-    }
-  };
-  for (const { file, dir } of items) {
-    if (externalImportAbort) {
-      log("Import stopped.");
-      break;
-    }
-    if (file.size > MAX_DRAG_IMPORT_BYTES) {
-      log(`${file.name} is too large to drag-import (${formatSize(MAX_DRAG_IMPORT_BYTES)} limit).`, "error");
-      continue;
-    }
-    const srcModified = file.lastModified ? Math.floor(file.lastModified / 1000) : null;
-    // resumable=false: OS drops re-send the whole file via put_bytes (no append).
-    const r = await resolveConflict(direction, destSide, dir, file.name, file.size, srcModified, file.name, batch, false);
-    if (!r.proceed) {
-      if (r.abort) {
-        log("Import cancelled.");
-        break;
-      }
-      addSkippedRow(direction, file.name, file.size);
-      log(`Skipped ${file.name} — target already exists.`);
-      continue;
-    }
-    // The row goes up now, so the whole drop shows as Queued at once rather
-    // than only the few files holding an upload slot. Bytes are still read
-    // only once a worker gets a slot (the memory bound above is unchanged).
-    const rowIt = addQueueRow({ id: `ext-${++extRowCounter}`, direction, name: file.name, size: file.size });
-    queued++;
-    // Conflict checks stay sequential (prompts can't overlap), but the actual
-    // uploads run a few at a time through the limiter below.
-    uploads.push(runLimited(() => uploadDroppedFile(file, dir, r.name, direction, destSide, rowIt)));
-  }
-  if (queued > 1) log(`Queued ${queued} files from the drop.`);
-  await Promise.all(uploads);
-  refresh(destSide);
-}
-
-// One OS-dropped file: read its bytes, send them via put_bytes, and drive its
-// hand-managed queue row (Queued → active → Done/Failed; no byte progress —
-// put_bytes is a single call). OS drops don't ride the transfer engine, so the
-// row (created by importExternalFiles when the file was accepted) is ours to
-// update.
-async function uploadDroppedFile(file, dir, name, direction, destSide, rowIt) {
-  if (externalImportAbort || (rowIt && rowIt.cancelled)) {
-    // Stopped or cancelled while waiting for an upload slot.
-    if (rowIt && rowIt.row.dataset.status === "active") markDropRowCancelled(rowIt);
-    return;
-  }
-  if (rowIt) {
-    // put_bytes is one call, so there's no mid-flight cancel; the toolbar Stop
-    // covers the rest of the drop.
-    rowIt.inFlight = true;
-    rowIt.cancelBtn.hidden = true;
-    rowIt.stat.textContent = destSide === "remote" ? "Uploading…" : "Importing…";
-  }
-  try {
-    log(`${destSide === "remote" ? "Uploading" : "Importing"} ${file.name}…`);
-    // Send the bytes as a raw IPC body (not a JSON number-array, which peaks
-    // at several times the file size in memory); routing metadata rides in a
-    // base64-encoded header.
-    const buf = await file.arrayBuffer();
-    const meta = encodeMeta({ id: activeTabId ?? 0, side: destSide, dir, name });
-    await invoke("put_bytes", buf, { headers: { "x-pb-meta": meta } });
-    if (rowIt) {
-      rowIt.fill.style.width = "100%";
-      rowIt.stat.textContent = "Done";
-      queueRun.success++;
-      setRowStatus(rowIt, "success");
-    }
-    log(`Transfer complete: ${file.name}`, "success");
-  } catch (e) {
-    if (rowIt) {
-      rowIt.stat.textContent = "Failed";
-      rowIt.row.title = String(e);
-      queueRun.failed++;
-      setRowStatus(rowIt, "failed");
-      rowIt.retryBtn.hidden = true; // retry re-enqueues engine transfers; drops have none
-    }
-    log(`Transfer failed: ${file.name} — ${e}`, "error");
-    // A gone connection can't recover mid-import — every remaining file would
-    // fail the same way, so stop the whole import instead of failing each.
-    if (String(e).includes("not connected")) {
-      if (!externalImportAbort) log("Import stopped — no longer connected.", "error");
-      externalImportAbort = true;
-    }
-  }
-}
-
-// A queued OS-drop row that won't be uploaded (Stop, or its ✕): mirrors the
-// engine's "Cancelled" rows. No retry — drops have no request to re-enqueue.
-function markDropRowCancelled(it) {
-  it.stat.textContent = "Cancelled";
-  setRowStatus(it, "failed");
-  it.retryBtn.hidden = true;
-}
-
-// Flatten a dropped FileSystemEntry tree (webkitGetAsEntry) into `out.dirs`
-// (rel paths, parents before children) and `out.files` ([{ file, rel }]).
-// Fully parallel: sibling directories walk concurrently and every file
-// resolves concurrently — each entry.file()/readEntries is a browser IPC
-// round-trip, so awaiting them one at a time made big trees take seconds.
-// readEntries hands back children in batches (~100), so drain until empty.
-// Failures log and skip the entry (never reject), so a partially unreadable
-// tree still imports what it can and `out` is complete when this resolves.
-async function walkDroppedEntries(entries, rel, out) {
-  const tasks = [];
-  for (const entry of entries) {
-    if (externalImportAbort) break;
-    if (entry.isDirectory) {
-      // Pushed before the child walk starts, so a parent always precedes its
-      // children in out.dirs even though branches interleave.
-      const sub = rel ? `${rel}/${entry.name}` : entry.name;
-      out.dirs.push(sub);
-      tasks.push(
-        (async () => {
-          const reader = entry.createReader();
-          const children = [];
-          try {
-            for (;;) {
-              const batch = await new Promise((res, rej) => reader.readEntries(res, rej));
-              if (!batch.length) break;
-              children.push(walkDroppedEntries(batch, sub, out));
-            }
-          } catch (e) {
-            log(`Could not read folder ${sub}: ${e}`, "error");
-          }
-          await Promise.all(children);
-        })(),
-      );
-    } else if (entry.isFile) {
-      tasks.push(
-        new Promise((res, rej) => entry.file(res, rej)).then(
-          (file) => {
-            out.files.push({ file, rel });
-          },
-          (e) => log(`Could not read ${rel ? `${rel}/` : ""}${entry.name} — ${e}`, "error"),
-        ),
-      );
-    }
-  }
-  await Promise.all(tasks);
-}
-
-// One OS-drop import at a time: the scan/mkdir phase of a folder drop takes a
-// while, and a second drop meanwhile would start an overlapping import that
-// fights the first with conflict prompts.
-let externalImportActive = false;
-// Drops that arrive while one is importing wait here (FIFO) and start as the
-// current import finishes, so dropping during a transfer still queues.
-const pendingImports = [];
-// Set by the Stop toolbar button; the import loops check it between steps.
-let externalImportAbort = false;
-// Wakes a running import's parked upload workers after a limits change, so a
-// raised concurrency setting applies mid-run. Set while an import is active.
-let externalImportPoke = null;
-// Local ids for OS-drop queue rows (they don't ride the transfer engine).
-let extRowCounter = 0;
 // walkIds of in-flight folder scans (transferFolder), so Stop can cancel_tree
 // them. list_tree always sends its final Done/Error on the channel — even when
 // cancelled — so the consuming loop ends cleanly.
 const activeWalks = new Set();
 
-// The Stop button is live whenever anything is moving: an OS-drop import, a
-// folder scan, or active queue transfers (prevActiveCount tracks the latter).
+// Transfer batches (a drag between panes, a drop from the file manager, a menu
+// Upload/Download, a double-click) are worked through one at a time: each
+// walks its items — conflict prompts, folder scans, enqueues — and two at once
+// would have their prompts fight. `batchesPending` counts the running batch
+// plus any waiting behind it.
+let batchChain = Promise.resolve();
+let batchesPending = 0;
+// Bumped by Stop: a batch that sees it change stops adding to the queue, and
+// one still waiting its turn is dropped.
+let stopGeneration = 0;
+
+// The Stop button is live whenever anything is moving: a batch being queued,
+// a folder scan, or active queue transfers (prevActiveCount tracks the latter).
 function updateStopButton() {
   const btn = document.getElementById("tool-stop");
-  if (btn) btn.disabled = !(externalImportActive || activeWalks.size > 0 || prevActiveCount > 0);
+  if (btn) btn.disabled = !(batchesPending > 0 || activeWalks.size > 0 || prevActiveCount > 0);
 }
 
 function stopAllActivity() {
   log("Stopping transfers…");
-  if (externalImportActive) externalImportAbort = true;
-  if (pendingImports.length > 0) {
-    log(`Discarded ${pendingImports.length} waiting drop${pendingImports.length === 1 ? "" : "s"}.`);
-    pendingImports.length = 0;
-  }
+  stopGeneration += 1;
   for (const id of activeWalks) invoke("cancel_tree", { walkId: id }).catch(() => {});
   for (const [id, it] of queue) {
     if (it.row.dataset.status === "active") cancelTransfer(id);
   }
 }
 
-async function runExternalImport(task) {
-  if (externalImportActive) {
-    // Imports can't overlap (see above), so the drop waits its turn instead of
-    // being ignored; it starts as soon as the current import's last upload ends.
-    pendingImports.push(task);
-    log(`Drop queued — it starts when the current import finishes (${pendingImports.length} waiting).`);
-    return;
-  }
-  externalImportActive = true;
-  externalImportAbort = false;
-  updateStopButton();
-  // One conflict-listing cache per drop (importExternalFiles no longer clears
-  // it itself — importExternalEntries seeds it with known-empty created dirs).
-  conflictCache.clear();
-  try {
-    await task();
-  } catch (e) {
-    log(`Import failed: ${e}`, "error");
-  } finally {
-    externalImportActive = false;
-    externalImportAbort = false;
-    externalImportPoke = null;
-    updateStopButton();
-    const next = pendingImports.shift();
-    if (next) {
-      // Start the waiting drop right away (no await in between, so the drain
-      // logic in updateQueueCounts never sees the import as finished).
-      runExternalImport(next);
-    } else if (prevActiveCount === 0) {
-      // One summary notification per run of drops (per-file drain events are
-      // suppressed while an import runs). If engine transfers are still
-      // active, skip — their eventual drain reports the combined tally.
-      notifyQueueDrained();
-    }
-  }
-}
-
-// Import an OS drop that contains folders: walk the dropped trees, recreate
-// the directory structure under destDir, then push the files through the same
-// conflict/put_bytes path as plain file drops. Entry names come straight from
-// the local filesystem, so no component can contain a separator or be "..".
-async function importExternalEntries(entries, destSide, destDir) {
-  if (!destDir) return;
-  if (destSide === "remote" && !state.remote.connected) {
+// Transfer `items` (entries on `srcSide`) into `destDir` on the other side.
+// Every transfer path funnels through here. The connection is pinned to the
+// tab that was active when the transfer was asked for — a long batch keeps
+// talking to that server even if the user switches tabs while it's still
+// scanning or queueing. (Reading the active tab lazily is what used to send
+// the rest of a batch to whichever tab was in front, failing those transfers.)
+function transferManyTo(items, srcSide, destSide, destDir, connId = activeTabId) {
+  if (srcSide === destSide || !destDir || items.length === 0) return Promise.resolve();
+  if (connId == null) {
     setStatus("Connect to a server before uploading.", true);
-    return;
+    return Promise.resolve();
   }
-  log(`Scanning ${entries.filter((e) => e.isDirectory).map((e) => e.name).join(", ")}…`);
-  const out = { dirs: [], files: [] };
-  await walkDroppedEntries(entries, "", out);
-  if (externalImportAbort) {
-    log("Import stopped.");
-    return;
+  const gen = stopGeneration;
+  batchesPending += 1;
+  updateStopButton();
+  if (batchesPending > 1) {
+    const n = items.length;
+    log(`${n} item${n === 1 ? "" : "s"} waiting — queued once the current batch has been added.`);
   }
-  if (out.files.length > 0) {
-    const nf = out.files.length;
-    const nd = out.dirs.length;
-    log(`Found ${nf} file${nf === 1 ? "" : "s"} in ${nd} folder${nd === 1 ? "" : "s"} — preparing folders…`);
-  }
-  // Create the tree one level at a time (parents before their children), each
-  // level as a single mkdir_many call the backend can pipeline — a round-trip
-  // per directory is what made big drops crawl. A dir the batch actually
-  // CREATED is known-empty, so its files skip the conflict listing via a
-  // seeded cache entry; one that already existed just lists on demand.
-  const levels = [];
-  for (const d of out.dirs) {
-    const depth = d.split("/").length - 1;
-    (levels[depth] ||= []).push(d);
-  }
-  for (const level of levels) {
-    if (!level) continue;
-    if (externalImportAbort) {
-      log("Import stopped.");
-      refresh(destSide);
-      return;
-    }
-    const dirs = level.map((d) => [joinPath(destDir, relParent(d)), relName(d)]);
+  const run = async () => {
     try {
-      const created = await invoke("mkdir_many", { id: activeTabId ?? 0, side: destSide, dirs });
-      created.forEach((ok, i) => {
-        if (ok) conflictCache.set(`${destSide}:${joinPath(destDir, level[i])}`, new Map());
-      });
+      if (gen !== stopGeneration) return; // Stop was pressed while this waited
+      conflictCache.clear(); // one destination-listing cache per batch
+      // One batch per multi-item transfer: a "for this transfer" answer in the
+      // conflict prompt covers every item, and Cancel abandons the rest.
+      const batch = items.length > 1 ? {} : null;
+      for (const item of items) {
+        if (gen !== stopGeneration) {
+          log("Transfer stopped.");
+          break;
+        }
+        await transferTo(item, srcSide, destSide, destDir, batch, connId);
+        if (batch && batch.aborted) {
+          log("Transfer cancelled.");
+          break;
+        }
+      }
     } catch (e) {
-      log(`Could not create folders: ${e}`, "error");
-      refresh(destSide);
-      return;
+      log(`Transfer failed: ${e}`, "error");
+    } finally {
+      batchesPending -= 1;
+      updateStopButton();
+      // Drain notifications are held back while batches are being queued (the
+      // active count can touch zero between files); send the one summary now
+      // if everything already finished. Otherwise the queue's own drain does.
+      if (batchesPending === 0 && prevActiveCount === 0) notifyQueueDrained();
     }
-  }
-  if (out.files.length === 0) {
-    log("Dropped folder has no files to transfer.");
-    refresh(destSide);
+  };
+  batchChain = batchChain.then(run);
+  return batchChain;
+}
+
+// Re-list a pane after a transfer changed it. A remote change only matters to
+// the view if its connection is still the tab in front.
+function refreshAfterTransfer(side, connId) {
+  if (side === "local" || connId === activeTabId) refresh(side);
+}
+
+// ---- Drops from the OS file manager ----
+// Tauri's native drag-drop reports the dropped items' real paths plus where
+// they landed, so they're transferred like any local file: through the
+// transfer engine, streamed, with progress, resume and cancel, and no size
+// limit. (They used to be read into memory in the webview and sent in one
+// call, which is what imposed a 250 MB cap.)
+
+// Native drag positions are physical pixels; the DOM works in CSS pixels.
+function nativeDragPoint(position) {
+  const scale = window.devicePixelRatio || 1;
+  return { x: position.x / scale, y: position.y / scale };
+}
+
+// While files hover over the window, highlight where they'd land. Only the
+// remote pane takes uploads; the local pane just opens what's dropped on it.
+function onNativeDragOver(position) {
+  if (!position) return;
+  const { x, y } = nativeDragPoint(position);
+  setDropHighlight(dropTargetAt(x, y));
+}
+
+async function onNativeDrop(paths, position) {
+  setDropHighlight(null);
+  if (!paths || paths.length === 0 || !position) return;
+  const { x, y } = nativeDragPoint(position);
+  // Resolve the target and its connection now — the panes (and the tab in
+  // front) can change while the paths are read.
+  const target = dropTargetAt(x, y);
+  const connId = activeTabId;
+  if (!target) {
+    if (paneSideOf(document.elementFromPoint(x, y)) === "remote" && !state.remote.connected) {
+      setStatus("Connect to a server before uploading.", true);
+    }
     return;
   }
-  log("Folders ready — checking for existing files…");
-  await importExternalFiles(
-    out.files.map(({ file, rel }) => ({ file, dir: joinPath(destDir, rel) })),
-    destSide,
-    destDir,
-  );
-}
-
-// Unified drop target: OS files take priority, else an in-app dragged file.
-function handleDrop(ev, destSide, destDir) {
-  // Folder drops need the entry API, and the item list is only readable while
-  // the drop event is live — capture entries synchronously, before any await.
-  const items = ev.dataTransfer.items;
-  const entries = items
-    ? [...items].map((it) => (it.webkitGetAsEntry ? it.webkitGetAsEntry() : null)).filter(Boolean)
-    : [];
-  if (entries.some((e) => e.isDirectory)) {
-    runExternalImport(() => importExternalEntries(entries, destSide, destDir));
+  let entries;
+  try {
+    entries = await invoke("stat_local", { paths });
+  } catch (e) {
+    log(`Could not read the dropped items: ${e}`, "error");
     return;
   }
-  const files = ev.dataTransfer.files;
-  if (files && files.length > 0) {
-    runExternalImport(() =>
-      importExternalFiles([...files].map((file) => ({ file, dir: destDir })), destSide, destDir),
-    );
-  } else if (dragItems && dragItems.length && dragItems[0].side !== destSide) {
-    transferManyTo(dragItems, dragItems[0].side, destSide, destDir);
+  if (entries.length === 0) {
+    log("Nothing in the drop could be read.", "error");
+    return;
   }
+  if (target.side === "local") {
+    // Already-local files have nowhere to transfer to: show them instead —
+    // open the dropped folder, or the folder holding the dropped file.
+    const first = entries[0];
+    const dir = first.kind === "dir" ? first.path : await invoke("local_parent", { path: first.path });
+    if (dir) navigateLocal(dir);
+    return;
+  }
+  transferManyTo(entries, "local", "remote", target.dir, connId);
 }
 
-async function transferManyTo(items, srcSide, destSide, destDir) {
-  // One batch per drop: a "for this transfer" answer in the conflict prompt
-  // covers every dropped item, and Cancel abandons the rest of the drop.
-  const batch = items.length > 1 ? {} : null;
-  for (const item of items) {
-    await transferTo(item, srcSide, destSide, destDir, batch);
-    if (batch && batch.aborted) {
-      log("Transfer cancelled.");
-      return;
-    }
-  }
-}
-
-async function enqueue(direction, src, dstDir, name, size, resumeOffset) {
-  const request = { direction, connection_id: activeTabId, src, dst_dir: dstDir, name, size };
+async function enqueue(direction, src, dstDir, name, size, resumeOffset, connId) {
+  const request = { direction, connection_id: connId, src, dst_dir: dstDir, name, size };
   if (resumeOffset) request.resume_offset = resumeOffset;
   try {
     const id = await invoke("enqueue_transfer", { request });
@@ -3419,8 +3316,10 @@ function onTransferUpdate(u) {
         log(`Transfer complete: ${it.name}`, "success");
         noteRemoteResult(it.connectionId, null);
         // Show the result in the destination pane (debounced so a folder of
-        // many files refreshes once, not per file).
-        scheduleRefresh(it.direction === "download" ? "local" : "remote");
+        // many files refreshes once, not per file). An upload on a tab that
+        // isn't in front has no visible pane to refresh.
+        if (it.direction === "download") scheduleRefresh("local");
+        else if (it.connectionId === activeTabId) scheduleRefresh("remote");
       }
       break;
     }
@@ -3593,12 +3492,13 @@ function updateQueueCounts() {
   document.getElementById("count-active").textContent = active;
   document.getElementById("count-failed").textContent = failed;
   document.getElementById("count-success").textContent = success;
+  document.getElementById("queue-retry-all").hidden = failed === 0;
   // The queue just drained (last active transfer reached a terminal state) —
   // notify with this run's tally.
-  // During an OS-drop import the active count can touch zero between files —
-  // suppress the drain notification there; runExternalImport sends one summary
-  // when the whole drop finishes instead.
-  if (prevActiveCount > 0 && active === 0 && !externalImportActive) notifyQueueDrained();
+  // While a batch is still being queued the active count can touch zero
+  // between files — hold the drain notification there; transferManyTo sends
+  // one summary when the batch has been queued and everything finished.
+  if (prevActiveCount > 0 && active === 0 && batchesPending === 0) notifyQueueDrained();
   prevActiveCount = active;
   updateStopButton();
 }
@@ -3638,16 +3538,7 @@ function switchQueueTab(tab) {
 }
 
 async function cancelTransfer(id) {
-  // OS-drop rows (string ids) have no engine transfer: a queued one is dropped
-  // before its upload starts; one already in put_bytes can't be interrupted.
-  if (typeof id === "string") {
-    const it = queue.get(id);
-    if (it && !it.inFlight && it.row.dataset.status === "active") {
-      it.cancelled = true;
-      markDropRowCancelled(it);
-    }
-    return;
-  }
+  if (typeof id === "string") return; // "Skipped" rows have no engine transfer
   try {
     await invoke("cancel_transfer", { id });
   } catch (e) {
@@ -3655,23 +3546,49 @@ async function cancelTransfer(id) {
   }
 }
 
-async function retryTransfer(id) {
+// Re-enqueue one failed/cancelled transfer: queue the same request again (a
+// fresh row arrives via the queued event), then drop the old row + record.
+// The old row stays if the request can't be queued (e.g. its connection was
+// closed), so the failure isn't silently lost. Returns whether it was re-queued.
+async function requeueTransfer(id) {
   const request = transferRequests.get(id);
-  if (!request) return;
-  // Drop the failed row + record, then re-enqueue (a fresh row arrives via the
-  // queued event) and jump to the Queued tab.
+  if (!request) return false;
   const it = queue.get(id);
-  if (it) it.row.remove();
-  queue.delete(id);
-  transferRequests.delete(id);
+  if (it && it.retrying) return false; // a second click while the first is in flight
+  if (it) it.retrying = true;
   try {
     const newId = await invoke("enqueue_transfer", { request });
     transferRequests.set(newId, request);
+    if (it) it.row.remove();
+    queue.delete(id);
+    transferRequests.delete(id);
+    return true;
   } catch (e) {
+    if (it) it.retrying = false;
     setStatus(`Transfer: ${e}`, true);
+    return false;
   }
+}
+
+async function retryTransfer(id) {
+  await requeueTransfer(id);
   updateQueueCounts();
   switchQueueTab("active");
+}
+
+// Retry everything in the Failed tab (failed and cancelled transfers alike),
+// in the order they were first queued.
+async function retryAllFailed() {
+  const ids = [...queue].filter(([, it]) => it.row.dataset.status === "failed").map(([id]) => id);
+  let n = 0;
+  for (const id of ids) {
+    if (await requeueTransfer(id)) n += 1;
+  }
+  updateQueueCounts();
+  if (n > 0) {
+    log(`Retrying ${n} transfer${n === 1 ? "" : "s"}.`);
+    switchQueueTab("active");
+  }
 }
 
 function clearFinished() {
@@ -3757,11 +3674,11 @@ function showFileMenu(x, y, entries, side) {
   showMenu(x, y, items);
 }
 
+// Send entries to the *other* pane's current directory (context menu,
+// double-click).
 async function transferManyEntries(entries, side) {
-  for (const e of entries) {
-    // eslint-disable-next-line no-await-in-loop
-    await transferEntry(e, side);
-  }
+  const dest = side === "local" ? "remote" : "local";
+  await transferManyTo(entries, side, dest, state[dest].path);
 }
 
 function showBgMenu(x, y, side) {
@@ -3772,11 +3689,12 @@ function showBgMenu(x, y, side) {
 }
 
 async function renameEntry(entry, side) {
+  const id = activeTabId; // the dialog is async — stay on the tab it was opened for
   const name = await promptDialog(`Rename "${entry.name}"`, "New name", entry.name);
   if (!name || name === entry.name) return;
   try {
     await invoke(side === "local" ? "local_rename" : "remote_rename", {
-      id: activeTabId,
+      id,
       from: entry.path,
       name,
     });
@@ -3791,7 +3709,7 @@ async function renameEntry(entry, side) {
 // whole tree before acting (unlike folder transfers, which consume the stream
 // incrementally). Rejects on a walk error. `onProgress(dirsListed, items)`
 // fires per streamed batch so long scans can show life.
-function collectTree(side, path, onProgress = null) {
+function collectTree(side, id, path, onProgress = null) {
   return new Promise((resolve, reject) => {
     const out = [];
     let batches = 0;
@@ -3803,7 +3721,7 @@ function collectTree(side, path, onProgress = null) {
       } else if (m.event === "done") resolve(out);
       else reject(new Error(m.message));
     };
-    invoke("list_tree", { side, id: activeTabId, path, walkId: ++treeWalkId, onBatch: chan }).catch(reject);
+    invoke("list_tree", { side, id, path, walkId: ++treeWalkId, onBatch: chan }).catch(reject);
   });
 }
 
@@ -3830,16 +3748,18 @@ function makeLimiter(max) {
 // delete files first, then directories deepest-first, then the folder itself.
 // Deletions run a few at a time — SFTP pipelines them over its one session;
 // FTP serializes on its control connection either way, so it's unaffected.
-async function removeEntry(entry, side) {
+// `id` pins the connection: a long recursive delete must keep deleting on the
+// server it started on, never on whichever tab is in front by then.
+async function removeEntry(entry, side, id) {
   if (entry.kind === "dir" && side !== "local") {
     log(`Deleting ${entry.name} — scanning…`);
-    const tree = await collectTree(side, entry.path, (dirs, items) => {
+    const tree = await collectTree(side, id, entry.path, (dirs, items) => {
       if (dirs % 20 === 0) setStatus(`Deleting ${entry.name} — scanned ${dirs} folders (${items} items)…`);
     });
     const files = tree.filter((t) => t.kind !== "dir");
     const dirs = tree.filter((t) => t.kind === "dir");
     log(`Deleting ${files.length} file${files.length === 1 ? "" : "s"} in ${dirs.length + 1} folder${dirs.length === 0 ? "" : "s"}…`);
-    const rm = (path, dir) => invoke("remote_remove", { id: activeTabId, path, dir });
+    const rm = (path, dir) => invoke("remote_remove", { id, path, dir });
     const limited = makeLimiter(8);
     let done = 0;
     await Promise.all(
@@ -3866,7 +3786,7 @@ async function removeEntry(entry, side) {
     return;
   }
   await invoke(side === "local" ? "local_remove" : "remote_remove", {
-    id: activeTabId,
+    id,
     path: entry.path,
     dir: entry.kind === "dir",
   });
@@ -3877,11 +3797,12 @@ async function deleteEntry(entry, side) {
     entry.kind === "dir"
       ? "This deletes the folder and everything in it."
       : "This can't be undone.";
+  const id = activeTabId;
   if (!(await confirmDialog(`Delete "${entry.name}"?`, detail, "Delete"))) return;
   try {
-    await removeEntry(entry, side);
+    await removeEntry(entry, side, id);
     setStatus(`Deleted ${entry.name}`);
-    refresh(side);
+    refreshAfterTransfer(side, id);
   } catch (e) {
     setStatus(`Delete failed: ${e}`, true);
   }
@@ -3893,12 +3814,13 @@ async function deleteEntries(entries, side) {
     return;
   }
   const detail = "This can't be undone. Folders are deleted with everything in them.";
+  const id = activeTabId;
   if (!(await confirmDialog(`Delete ${entries.length} items?`, detail, "Delete"))) return;
   let failed = 0;
   for (const e of entries) {
     try {
       // eslint-disable-next-line no-await-in-loop
-      await removeEntry(e, side);
+      await removeEntry(e, side, id);
     } catch (_) {
       failed += 1;
     }
@@ -3908,18 +3830,19 @@ async function deleteEntries(entries, side) {
       ? `Deleted ${entries.length - failed} of ${entries.length} — ${failed} failed`
       : `Deleted ${entries.length} items`,
   );
-  refresh(side);
+  refreshAfterTransfer(side, id);
 }
 
 async function newFolder(side) {
   const parent = side === "local" ? state.local.path : state.remote.path;
   if (!parent) return;
+  const id = activeTabId;
   const name = await promptDialog("New folder", "Folder name", "");
   if (!name) return;
   try {
-    await invoke(side === "local" ? "local_mkdir" : "remote_mkdir", { id: activeTabId, parent, name });
+    await invoke(side === "local" ? "local_mkdir" : "remote_mkdir", { id, parent, name });
     setStatus(`Created ${name}`);
-    refresh(side);
+    refreshAfterTransfer(side, id);
   } catch (e) {
     setStatus(`New folder failed: ${e}`, true);
   }
@@ -4003,32 +3926,6 @@ function promptPassword(title, label) {
   return buildDialog({ title, label, input: true, inputType: "password", trim: false, confirmText: "Connect" });
 }
 
-// Make a pane's list a drop target for files dragged from the other pane.
-function dropAccepts(ev, targetSide) {
-  return (
-    [...ev.dataTransfer.types].includes("Files") ||
-    (dragItems && dragItems.length && dragItems[0].side !== targetSide)
-  );
-}
-
-function setupDropZone(listEl, targetSide) {
-  listEl.addEventListener("dragover", (ev) => {
-    if (dropAccepts(ev, targetSide)) {
-      ev.preventDefault();
-      ev.dataTransfer.dropEffect = "copy";
-      listEl.classList.add("drop-active");
-    }
-  });
-  listEl.addEventListener("dragleave", (ev) => {
-    if (!listEl.contains(ev.relatedTarget)) listEl.classList.remove("drop-active");
-  });
-  listEl.addEventListener("drop", (ev) => {
-    ev.preventDefault();
-    listEl.classList.remove("drop-active");
-    handleDrop(ev, targetSide, state[targetSide].path);
-  });
-}
-
 // ---- Settings ----
 const SETTINGS_KEY = "packetboat.settings";
 const settings = {
@@ -4085,9 +3982,6 @@ function applyTransferLimits() {
     uploads: clampInt(settings.maxUploads, 0, 10, 0),
     sftp: clampInt(settings.maxTransfersSftp, 1, 10, 4),
   }).catch(() => {});
-  // A running OS-drop import reads the limits live — wake any workers parked
-  // on the old value so a mid-run raise takes effect immediately.
-  if (externalImportPoke) externalImportPoke();
 }
 
 function clampInt(v, min, max, fallback) {
@@ -4295,9 +4189,6 @@ function wireEvents() {
     });
   });
 
-  setupDropZone(el.listLocal, "local");
-  setupDropZone(el.listRemote, "remote");
-
   el.pathLocal.addEventListener("keydown", (e) => {
     if (e.key === "Enter") navigateLocal(el.pathLocal.value.trim());
   });
@@ -4306,6 +4197,7 @@ function wireEvents() {
   });
 
   document.getElementById("queue-clear").addEventListener("click", clearFinished);
+  document.getElementById("queue-retry-all").addEventListener("click", retryAllFailed);
   for (const tab of document.querySelectorAll(".q-tab")) {
     tab.addEventListener("click", () => switchQueueTab(tab.dataset.tab));
   }
@@ -4428,6 +4320,36 @@ function wireEvents() {
     if (!el.sitesModal.hidden) closeSites();
   });
 
+  // Back / forward through a pane's folder history: the mouse's side buttons
+  // (3 = back, 4 = forward) act on the pane under the pointer; Alt+Left /
+  // Alt+Right act on the pane that has focus. Both are ignored while a dialog
+  // is open. mousedown is swallowed too, so the webview doesn't try its own
+  // history navigation.
+  const dialogOpen = () => !!document.querySelector(".modal-backdrop:not([hidden])");
+  let lastPaneSide = "local";
+  document.addEventListener("mousedown", (e) => {
+    const side = paneSideOf(e.target);
+    if (side) lastPaneSide = side;
+    if (e.button === 3 || e.button === 4) e.preventDefault();
+  });
+  document.addEventListener("mouseup", (e) => {
+    if (e.button !== 3 && e.button !== 4) return;
+    e.preventDefault();
+    if (dialogOpen()) return;
+    goHistory(paneSideOf(e.target) || lastPaneSide, e.button === 3 ? -1 : 1);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (!e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    // Leave text fields alone: Option+Arrow is word-by-word caret movement on
+    // macOS, and nobody editing a path wants the pane to navigate under them.
+    const t = e.target;
+    if (t && t.closest && t.closest("input, textarea, select, [contenteditable]")) return;
+    if (dialogOpen()) return;
+    e.preventDefault();
+    goHistory(paneSideOf(document.activeElement) || lastPaneSide, e.key === "ArrowLeft" ? -1 : 1);
+  });
+
   // Right-click context menus + marquee selection on each pane.
   for (const [body, side] of [
     [el.bodyLocal, "local"],
@@ -4512,6 +4434,16 @@ async function init() {
       const id = e.payload;
       if (tabs.some((t) => t.id === id)) activateTab(id, true);
     });
+    // The backend noticed a dead link (or its recovery) on its own — SFTP
+    // keepalives going unanswered — so the tab says so before the next action.
+    await tauriEvent.listen("connection://state", (e) => {
+      noteRemoteResult(e.payload.id, e.payload.lost ? "connection lost" : null);
+    });
+    // Files dragged in from the OS file manager (native drag-drop: real paths).
+    await tauriEvent.listen("tauri://drag-enter", (e) => onNativeDragOver(e.payload.position));
+    await tauriEvent.listen("tauri://drag-over", (e) => onNativeDragOver(e.payload.position));
+    await tauriEvent.listen("tauri://drag-leave", () => setDropHighlight(null));
+    await tauriEvent.listen("tauri://drag-drop", (e) => onNativeDrop(e.payload.paths, e.payload.position));
   }
   try {
     await loadTreeRoots("local");

@@ -819,6 +819,29 @@ input[type="number"]::-webkit-inner-spin-button {
   cursor: pointer;
 }
 
+/* The ".." (up one level) row heading a listing — navigation, not a file. */
+.row.up-row .label {
+  color: var(--muted);
+  letter-spacing: 1px;
+}
+
+/* Label that follows the pointer while rows are dragged between panes. */
+.drag-ghost {
+  position: fixed;
+  z-index: 1000;
+  max-width: 260px;
+  padding: 3px 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid var(--accent);
+  border-radius: 4px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  pointer-events: none; /* never the element under the pointer (drop targeting) */
+}
+
 .cell {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1322,6 +1345,17 @@ input[type="number"]::-webkit-inner-spin-button {
 
 .btn-link:hover {
   text-decoration: underline;
+}
+
+/* Right side of the queue header: Retry all failed · Clear finished. */
+.queue-actions {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.queue-actions [hidden] {
+  display: none;
 }
 
 .queue-list {

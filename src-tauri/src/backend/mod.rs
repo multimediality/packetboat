@@ -146,6 +146,15 @@ pub trait StorageBackend: Send + Sync {
         out
     }
 
+    /// Whether the backend already knows its link is dead (without probing
+    /// the network). Backends with their own liveness signal — SFTP's SSH
+    /// keepalives — override this so the UI can show a lost connection before
+    /// the next operation trips over it; the rest report `false` and are only
+    /// found out by a failing operation.
+    async fn link_lost(&self) -> bool {
+        false
+    }
+
     async fn remove(&self, path: &str, is_dir: bool) -> BackendResult<()>;
 
     async fn rename(&self, from: &str, to: &str) -> BackendResult<()>;

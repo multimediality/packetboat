@@ -38,13 +38,16 @@ macOS, and Linux.
 - **Dual-pane browser** — local ⇄ remote, each with a folder tree and a file
   list. Tabbed, so several remote connections can be open at once (each tab keeps
   its own local + remote folder). **Multi-select** (click / Ctrl / Shift / marquee
-  drag) and **type-ahead** (type a name to jump to it). Optional **synchronized
-  browsing** mirrors navigation between the two panes.
+  drag) and **type-ahead** (type a name to jump to it). Per-pane **back / forward**
+  history (mouse side buttons or Alt+←/→) and a `..` row to go up. Optional
+  **synchronized browsing** mirrors navigation between the two panes.
 - **Transfers** — a queue that **streams** with live per-file progress (no
   whole-file buffering), running **several at once** (configurable, with per-site
   connection pooling for FTP). Drag-and-drop between panes, onto folders, and
-  from Explorer; **whole folders transfer recursively**. Interrupted transfers
-  can **resume** (SFTP and FTP both ways, plus cloud downloads).
+  from Explorer (any size — OS drops ride the same queue); **whole folders
+  transfer recursively**. Interrupted transfers can **resume** (SFTP and FTP
+  both ways, plus cloud downloads), and failed ones can be retried one by one
+  or all at once.
 - **Conflict handling** — when a file already exists, overwrite, keep the
   newer / larger, resume, auto-rename, or skip — per transfer, for the session,
   or as a saved default for uploads and downloads.

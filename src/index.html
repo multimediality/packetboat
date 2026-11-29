@@ -164,7 +164,10 @@
             <button class="q-tab" data-tab="failed">Failed <span class="q-count" id="count-failed">0</span></button>
             <button class="q-tab" data-tab="success">Successful <span class="q-count" id="count-success">0</span></button>
           </div>
-          <button class="btn-link" id="queue-clear" title="Remove finished and failed transfers">Clear finished</button>
+          <div class="queue-actions">
+            <button class="btn-link" id="queue-retry-all" title="Retry every failed or cancelled transfer" hidden>Retry all failed</button>
+            <button class="btn-link" id="queue-clear" title="Remove finished and failed transfers">Clear finished</button>
+          </div>
         </div>
         <div class="queue-list" id="queue-list" data-tab="active"></div>
       </section>

@@ -14,6 +14,10 @@ import {
   joinUnder,
   normalizeOpRef,
   entryComparator,
+  newHistory,
+  historyPush,
+  historyTarget,
+  isRootPath,
 } from "./util.js";
 
 test("joinPath collapses a trailing separator on the base", () => {
@@ -112,4 +116,42 @@ test("entryComparator sorts by modified; missing dates sort oldest", () => {
   const entries = [file("new.txt", 1, 2000), dir("old-dir", 500), file("undated.txt", 1), dir("new-dir", 1500)];
   assert.deepEqual(names(entries, "modified", 1), ["old-dir", "new-dir", "undated.txt", "new.txt"]);
   assert.deepEqual(names(entries, "modified", -1), ["new-dir", "old-dir", "new.txt", "undated.txt"]);
+});
+
+test("historyPush records navigations and drops forward entries", () => {
+  const h = newHistory();
+  historyPush(h, "/a");
+  historyPush(h, "/a/b");
+  historyPush(h, "/a/b"); // refresh — no duplicate
+  assert.deepEqual(h, { stack: ["/a", "/a/b"], index: 1 });
+  h.index = historyTarget(h, -1); // back to /a
+  historyPush(h, "/c"); // new branch replaces the forward entry
+  assert.deepEqual(h, { stack: ["/a", "/c"], index: 1 });
+});
+
+test("historyPush caps the stack, dropping the oldest", () => {
+  const h = newHistory();
+  for (let i = 0; i < 5; i += 1) historyPush(h, `/d${i}`, 3);
+  assert.deepEqual(h, { stack: ["/d2", "/d3", "/d4"], index: 2 });
+});
+
+test("historyTarget returns -1 at either end", () => {
+  const h = newHistory();
+  assert.equal(historyTarget(h, -1), -1);
+  historyPush(h, "/a");
+  historyPush(h, "/b");
+  assert.equal(historyTarget(h, 1), -1);
+  assert.equal(historyTarget(h, -1), 0);
+  h.index = 0;
+  assert.equal(historyTarget(h, -1), -1);
+  assert.equal(historyTarget(h, 1), 1);
+});
+
+test("isRootPath spots roots on each path style", () => {
+  for (const p of ["/", "C:\\", "C:", "d:/", "\\\\nas\\share", "\\\\nas\\share\\", "", null]) {
+    assert.equal(isRootPath(p), true, String(p));
+  }
+  for (const p of ["/home", "/home/", "C:\\Users", "\\\\nas\\share\\dir", "relative"]) {
+    assert.equal(isRootPath(p), false, p);
+  }
 });
