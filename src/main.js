@@ -588,6 +588,10 @@ async function navigateLocal(path, histIndex = null, histDelta = 0) {
     // If the user switched tabs while this was loading, discard the stale result
     // instead of writing it into the now-active tab (which would corrupt sync).
     if (tabAtStart !== activeTabId) return;
+    // A re-listing of the folder already shown (refresh, or after a transfer)
+    // isn't a move, so it mustn't mirror: that would drag the other pane back
+    // from wherever the user took it outside the synced folders.
+    const moved = state.local.path !== path;
     state.local.path = path;
     noteNavigation("local", path, histIndex);
     // Remember this tab's local folder so switching tabs restores it (each
@@ -599,7 +603,7 @@ async function navigateLocal(path, histIndex = null, histDelta = 0) {
     renderList(el.bodyLocal, entries, "local");
     setStatus(`Local: ${path} — ${entries.length} item${entries.length === 1 ? "" : "s"}`);
     revealInTree("local", path, entries);
-    await syncMirror("local", path, histDelta);
+    if (moved) await syncMirror("local", path, histDelta);
   } catch (e) {
     setPaneMessage(el.bodyLocal, `${e}`, true);
     setStatus(`Local: ${e}`, true);
@@ -617,13 +621,14 @@ async function navigateRemote(path, histIndex = null, histDelta = 0) {
     const entries = await invoke("list_remote", { id, path });
     noteRemoteResult(id, null);
     if (id !== activeTabId) return; // switched tabs mid-load — stale result
+    const moved = state.remote.path !== path; // see navigateLocal
     state.remote.path = path;
     noteNavigation("remote", path, histIndex);
     el.pathRemote.value = path;
     renderList(el.bodyRemote, entries, "remote");
     log(`Directory listing of ${path} — ${entries.length} item${entries.length === 1 ? "" : "s"}`);
     revealInTree("remote", path, entries);
-    await syncMirror("remote", path, histDelta);
+    if (moved) await syncMirror("remote", path, histDelta);
   } catch (e) {
     // The pane stays neutral; the reason (concise) goes to the message log,
     // which mirrors it into the status bar — no verbose error wall, no triplate.
