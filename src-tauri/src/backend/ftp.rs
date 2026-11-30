@@ -22,7 +22,7 @@ use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,37 @@ use tokio::sync::Mutex;
 
 /// Chunk size for the streaming data pump.
 const STREAM_CHUNK: usize = 128 * 1024;
+
+/// How long opening a data connection (PASV, connect, TLS handshake, STOR) may
+/// take before the attempt is given up. Without it a connect the server never
+/// answers (a firewall throttling new connections, say) sits until the engine's
+/// 60 s stall timeout and is reported only as "stalled".
+const DATA_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long to wait for the server to close its side of an upload's TLS data
+/// connection (see [`close_data_stream`]). Servers do it at once; the cap only
+/// bounds one that doesn't.
+const DATA_CLOSE_WAIT: Duration = Duration::from_secs(3);
+
+/// End an upload's data stream in order: send our close, then read until the
+/// server closes too (or `wait` runs out) instead of dropping the socket at
+/// once. On a TLS data connection the server always has something in flight
+/// that we haven't read (TLS 1.3 session tickets, its own close_notify), and
+/// closing a socket with unread data makes the OS send a reset rather than a
+/// normal close. A reset can overtake the file's last bytes, and the server
+/// then reports `451 Error during read from data connection`.
+async fn close_data_stream<S>(stream: &mut S, wait: Duration) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream.shutdown().await?;
+    let mut sink = [0u8; 1024];
+    let _ = tokio::time::timeout(wait, async {
+        while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+    })
+    .await;
+    Ok(())
+}
 
 /// True for errors that mean the control connection is dead and a fresh login
 /// would recover: a socket-level failure (reset/abort/broken pipe) or a `421`
@@ -260,21 +291,35 @@ impl Conn {
         mut rx: mpsc::Receiver<Vec<u8>>,
     ) -> BackendResult<()> {
         macro_rules! pump {
-            ($s:expr) => {{
-                let mut stream = if append {
-                    $s.append_with_stream(path).await?
-                } else {
-                    $s.put_with_stream(path).await?
+            ($s:expr, $tls:expr) => {{
+                let open = async {
+                    if append {
+                        $s.append_with_stream(path).await
+                    } else {
+                        $s.put_with_stream(path).await
+                    }
                 };
+                let mut stream = tokio::time::timeout(DATA_OPEN_TIMEOUT, open)
+                    .await
+                    .map_err(|_| {
+                        BackendError::Other("timed out opening the data connection".into())
+                    })??;
                 while let Some(chunk) = rx.recv().await {
                     stream.write_all(&chunk).await?;
+                }
+                // Plain TCP has nothing unread at this point, so only TLS needs
+                // the orderly close (finalize's own shutdown is then a no-op).
+                if $tls {
+                    close_data_stream(&mut stream, DATA_CLOSE_WAIT)
+                        .await
+                        .map_err(FtpError::ConnectionError)?;
                 }
                 $s.finalize_put_stream(stream).await?;
             }};
         }
         match self {
-            Conn::Plain(s) => pump!(s),
-            Conn::Secure(s) => pump!(s),
+            Conn::Plain(s) => pump!(s, false),
+            Conn::Secure(s) => pump!(s, true),
         }
         Ok(())
     }
@@ -977,7 +1022,39 @@ fn join_path(base: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{default_encryption, default_passive, default_port, fingerprint_of, join_path};
+    use super::{
+        close_data_stream, default_encryption, default_passive, default_port, fingerprint_of,
+        join_path,
+    };
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn close_data_stream_reads_until_the_peer_closes() {
+        let (mut ours, mut peer) = tokio::io::duplex(64);
+        let server = tokio::spawn(async move {
+            // Unread data in flight when we close (like TLS session tickets).
+            peer.write_all(b"ticket").await.unwrap();
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).await.unwrap(); // sees our close
+            got
+        });
+        ours.write_all(b"file").await.unwrap();
+        close_data_stream(&mut ours, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(server.await.unwrap(), b"file");
+    }
+
+    #[tokio::test]
+    async fn close_data_stream_gives_up_on_a_peer_that_never_closes() {
+        let (mut ours, _peer) = tokio::io::duplex(64);
+        let start = Instant::now();
+        close_data_stream(&mut ours, Duration::from_millis(50))
+            .await
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn fingerprint_is_uppercase_colon_hex_sha256() {
