@@ -20,6 +20,7 @@ import {
   historyStepTo,
   isRootPath,
   clampSize,
+  nativeDragPoint,
 } from "./util.js";
 
 test("joinPath collapses a trailing separator on the base", () => {
@@ -175,4 +176,12 @@ test("historyStepTo steps only onto the expected path", () => {
   assert.equal(historyStepTo(h, 1, "/r/a/b"), -1); // nothing forward
   h.index = 1;
   assert.equal(historyStepTo(h, 1, "/r/a/b"), 2);
+});
+
+test("nativeDragPoint scales only positions reported in device pixels", () => {
+  const pos = { x: 1800, y: 800 };
+  assert.deepEqual(nativeDragPoint(pos, 2, true), { x: 900, y: 400 }); // Windows at 200%
+  assert.deepEqual(nativeDragPoint(pos, 2, false), { x: 1800, y: 800 }); // Retina Mac: already points
+  assert.deepEqual(nativeDragPoint(pos, 1, true), { x: 1800, y: 800 });
+  assert.deepEqual(nativeDragPoint(pos, 0, true), { x: 1800, y: 800 }); // no usable scale
 });

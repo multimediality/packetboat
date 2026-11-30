@@ -20,6 +20,7 @@ import {
   historyStepTo,
   isRootPath,
   clampSize,
+  nativeDragPoint,
 } from "./util.js";
 
 // Guard the Tauri API so the shell still renders outside a Tauri window
@@ -3230,24 +3231,24 @@ function refreshAfterTransfer(side, connId) {
 // limit. (They used to be read into memory in the webview and sent in one
 // call, which is what imposed a 250 MB cap.)
 
-// Native drag positions are physical pixels; the DOM works in CSS pixels.
-function nativeDragPoint(position) {
-  const scale = window.devicePixelRatio || 1;
-  return { x: position.x / scale, y: position.y / scale };
+// The DOM works in CSS pixels; only Windows reports drag positions in device
+// pixels (see nativeDragPoint in util.js).
+function nativeDragAt(position) {
+  return nativeDragPoint(position, window.devicePixelRatio, localIsWindows);
 }
 
 // While files hover over the window, highlight where they'd land. Only the
 // remote pane takes uploads; the local pane just opens what's dropped on it.
 function onNativeDragOver(position) {
   if (!position) return;
-  const { x, y } = nativeDragPoint(position);
+  const { x, y } = nativeDragAt(position);
   setDropHighlight(dropTargetAt(x, y));
 }
 
 async function onNativeDrop(paths, position) {
   setDropHighlight(null);
   if (!paths || paths.length === 0 || !position) return;
-  const { x, y } = nativeDragPoint(position);
+  const { x, y } = nativeDragAt(position);
   // Resolve the target and its connection now — the panes (and the tab in
   // front) can change while the paths are read.
   const target = dropTargetAt(x, y);

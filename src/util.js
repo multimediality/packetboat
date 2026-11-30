@@ -162,3 +162,12 @@ export function clampSize(value, min, max, fallback = min) {
   const v = Number.isFinite(value) ? value : fallback;
   return Math.max(min, Math.min(max, v));
 }
+
+// Where a native (Tauri) drag event is, in CSS pixels. The event calls its
+// position "physical", but only Windows reports device pixels; macOS and Linux
+// already report logical points, so dividing those by the display scale lands
+// on the wrong element (on a 2x Mac: the pane to the left of the cursor).
+export function nativeDragPoint(position, scale, physical) {
+  const s = physical && scale > 0 ? scale : 1;
+  return { x: position.x / s, y: position.y / s };
+}
