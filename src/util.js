@@ -171,3 +171,28 @@ export function nativeDragPoint(position, scale, physical) {
   const s = physical && scale > 0 ? scale : 1;
   return { x: position.x / s, y: position.y / s };
 }
+
+// True when every whitespace-separated term of `query` occurs somewhere in
+// `text`, ignoring case. An empty query matches everything.
+export function matchesQuery(text, query) {
+  const hay = String(text || "").toLowerCase();
+  return String(query || "")
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((term) => hay.includes(term));
+}
+
+// What a saved site can be found by: its name, host, protocol, user name and,
+// for cloud sites, bucket / endpoint. Never anything secret.
+export function siteSearchText(site) {
+  const c = site.config || {};
+  return [site.name, site.host, site.protocol, site.username, c.bucket, c.endpoint]
+    .filter(Boolean)
+    .join(" ");
+}
+
+// The saved sites matching a search, in their original order.
+export function filterSites(sites, query) {
+  return sites.filter((site) => matchesQuery(siteSearchText(site), query));
+}

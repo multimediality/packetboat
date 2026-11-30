@@ -21,6 +21,9 @@ import {
   isRootPath,
   clampSize,
   nativeDragPoint,
+  matchesQuery,
+  filterSites,
+  siteSearchText,
 } from "./util.js";
 
 // Guard the Tauri API so the shell still renders outside a Tauri window
@@ -91,6 +94,7 @@ function cacheEls() {
   // Site manager
   el.sitesModal = document.getElementById("sites-modal");
   el.sitesList = document.getElementById("sites-list");
+  el.sitesSearch = document.getElementById("sites-search");
   el.sitesForm = document.querySelector(".sites-form");
   el.siteDuplicate = document.getElementById("site-duplicate");
   el.siteDelete = document.getElementById("site-delete");
@@ -1551,17 +1555,25 @@ async function loadSites() {
   renderSites();
 }
 
+// The Site Manager's search box narrows the list; selection, Shift-ranges and
+// arrow keys all work on what's shown.
+let siteFilter = "";
+function visibleSites() {
+  return filterSites(sites, siteFilter);
+}
+
 function renderSites() {
   el.sitesList.innerHTML = "";
-  if (sites.length === 0) {
+  const shown = visibleSites();
+  if (shown.length === 0) {
     const empty = document.createElement("div");
     empty.className = "sites-empty";
-    empty.textContent = "No saved sites yet.";
+    empty.textContent = sites.length === 0 ? "No saved sites yet." : "No sites match your search.";
     el.sitesList.appendChild(empty);
     updateSiteButtons();
     return;
   }
-  sites.forEach((site, index) => {
+  shown.forEach((site) => {
     const item = document.createElement("div");
     item.className = "site-item" + (selectedSiteIds.includes(site.id) ? " selected" : "");
     const name = document.createElement("span");
@@ -1573,23 +1585,29 @@ function renderSites() {
       : site.host || "—";
     sub.textContent = `${site.protocol.toUpperCase()} · ${detail}`;
     item.append(name, sub);
-    item.addEventListener("click", (ev) => onSiteClick(index, ev));
+    item.addEventListener("click", (ev) => onSiteClick(site, ev));
     el.sitesList.appendChild(item);
   });
 }
 
 // Site-list click: plain = single, Ctrl/Cmd = toggle, Shift = range from the
 // anchor — mirrors the file-list multi-select.
-function onSiteClick(index, ev) {
-  const id = sites[index].id;
+function onSiteClick(site, ev) {
+  const id = site.id;
+  const index = sites.indexOf(site);
+  // A Shift-range runs over the rows on screen, so it never picks up sites the
+  // search has hidden.
+  const shown = visibleSites();
+  const from = shown.indexOf(sites[siteAnchorIndex]);
   if (ev.ctrlKey || ev.metaKey) {
     const i = selectedSiteIds.indexOf(id);
     if (i >= 0) selectedSiteIds.splice(i, 1);
     else selectedSiteIds.push(id);
     siteAnchorIndex = index;
-  } else if (ev.shiftKey && siteAnchorIndex >= 0 && siteAnchorIndex < sites.length) {
-    const [a, b] = siteAnchorIndex <= index ? [siteAnchorIndex, index] : [index, siteAnchorIndex];
-    selectedSiteIds = sites.slice(a, b + 1).map((s) => s.id);
+  } else if (ev.shiftKey && from >= 0) {
+    const to = shown.indexOf(site);
+    const [a, b] = from <= to ? [from, to] : [to, from];
+    selectedSiteIds = shown.slice(a, b + 1).map((s) => s.id);
   } else {
     selectedSiteIds = [id];
     siteAnchorIndex = index;
@@ -1604,20 +1622,21 @@ function onSiteClick(index, ev) {
 // the panel follows the selection instead of leaving it clipped off-screen.
 function onSiteListKey(ev) {
   if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(ev.key)) return;
-  if (sites.length === 0) return;
+  const shown = visibleSites();
+  if (shown.length === 0) return;
   ev.preventDefault();
   const cur =
     selectedSiteIds.length === 1
-      ? sites.findIndex((s) => s.id === selectedSiteIds[0])
-      : siteAnchorIndex;
+      ? shown.findIndex((s) => s.id === selectedSiteIds[0])
+      : shown.indexOf(sites[siteAnchorIndex]);
   let next;
   if (ev.key === "Home") next = 0;
-  else if (ev.key === "End") next = sites.length - 1;
-  else if (cur < 0) next = ev.key === "ArrowDown" ? 0 : sites.length - 1;
+  else if (ev.key === "End") next = shown.length - 1;
+  else if (cur < 0) next = ev.key === "ArrowDown" ? 0 : shown.length - 1;
   else next = ev.key === "ArrowDown" ? cur + 1 : cur - 1;
-  next = Math.max(0, Math.min(sites.length - 1, next));
-  selectedSiteIds = [sites[next].id];
-  siteAnchorIndex = next;
+  next = Math.max(0, Math.min(shown.length - 1, next));
+  selectedSiteIds = [shown[next].id];
+  siteAnchorIndex = sites.indexOf(shown[next]);
   applySiteSelection(); // re-renders the list synchronously, then we scroll to it
   scrollSelectedSiteIntoView();
 }
@@ -2731,6 +2750,8 @@ async function connectFromMenu(site) {
   });
 }
 
+const MENU_SEARCH_MIN = 8; // saved sites before the dropdown gets a search box
+
 function openSitesDropdown(anchorEl) {
   const items = [];
   if (sites.length === 0) {
@@ -2739,6 +2760,7 @@ function openSitesDropdown(anchorEl) {
     for (const site of sites) {
       items.push({
         label: `${site.name || site.host} · ${site.protocol.toUpperCase()}`,
+        keywords: siteSearchText(site),
         action: () => connectFromMenu(site),
       });
     }
@@ -2746,7 +2768,9 @@ function openSitesDropdown(anchorEl) {
   items.push({ sep: true });
   items.push({ label: "Open Site Manager…", action: openSites });
   const r = anchorEl.getBoundingClientRect();
-  showMenu(r.left, r.bottom + 4, items);
+  // A search box once the list is long enough to need one.
+  const search = sites.length >= MENU_SEARCH_MIN ? "Search sites…" : null;
+  showMenu(r.left, r.bottom + 4, items, { search });
 }
 
 function setSitesError(msg) {
@@ -2763,6 +2787,8 @@ async function openSites() {
   selectedSiteIds = [];
   selectedSiteId = null;
   siteAnchorIndex = -1;
+  siteFilter = "";
+  el.sitesSearch.value = "";
   el.sitesModal.hidden = false;
   await loadSites();
   // Nothing selected yet → blank, disabled form until the user picks or adds one.
@@ -3632,10 +3658,32 @@ function closeMenu() {
   }
 }
 
-function showMenu(x, y, items) {
+// `opts.search` (a placeholder string) puts a search box at the top that
+// narrows the items carrying `keywords`; items without them always show.
+function showMenu(x, y, items, opts = {}) {
   closeMenu();
   const menu = document.createElement("div");
   menu.className = "ctx-menu";
+  const searchable = []; // [{ item, keywords }]
+  let search = null;
+  let none = null;
+  if (opts.search) {
+    search = document.createElement("input");
+    search.type = "search";
+    search.className = "ctx-search";
+    search.placeholder = opts.search;
+    search.setAttribute("aria-label", opts.search);
+    search.autocomplete = "off";
+    search.spellcheck = false;
+    // A click anywhere else closes the menu; one in the box must not.
+    search.addEventListener("click", (e) => e.stopPropagation());
+    menu.appendChild(search);
+    none = document.createElement("div");
+    none.className = "ctx-none";
+    none.textContent = "No matches";
+    none.hidden = true;
+    menu.appendChild(none);
+  }
   for (const it of items) {
     if (it.sep) {
       const sep = document.createElement("div");
@@ -3650,7 +3698,43 @@ function showMenu(x, y, items) {
       closeMenu();
       it.action();
     });
+    if (it.keywords != null) searchable.push({ item, keywords: it.keywords });
     menu.appendChild(item);
+  }
+  if (search) {
+    const shownItems = () => [...menu.querySelectorAll(".ctx-item:not([hidden])")];
+    const setActive = (target) => {
+      menu.querySelectorAll(".ctx-item.active").forEach((n) => n.classList.remove("active"));
+      if (target) {
+        target.classList.add("active");
+        target.scrollIntoView({ block: "nearest" });
+      }
+    };
+    search.addEventListener("input", () => {
+      let first = null;
+      for (const { item, keywords } of searchable) {
+        item.hidden = !matchesQuery(keywords, search.value);
+        if (!item.hidden && !first) first = item;
+      }
+      none.hidden = !!first;
+      // While searching, Enter takes the first match.
+      setActive(search.value.trim() ? first : null);
+    });
+    search.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const list = shownItems();
+        if (list.length === 0) return;
+        const cur = list.indexOf(menu.querySelector(".ctx-item.active"));
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        const next = cur < 0 ? (step > 0 ? 0 : list.length - 1) : cur + step;
+        setActive(list[Math.max(0, Math.min(list.length - 1, next))]);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        const active = menu.querySelector(".ctx-item.active:not([hidden])");
+        if (active) active.click();
+      }
+    });
   }
   document.body.appendChild(menu);
   // Keep the menu on screen: clamp horizontally, and if it's taller than the
@@ -3670,6 +3754,10 @@ function showMenu(x, y, items) {
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
   menu.style.maxHeight = `${window.innerHeight - margin - top}px`;
+  if (search) {
+    menu.style.minWidth = `${r.width}px`; // don't shrink as matches narrow
+    search.focus();
+  }
   activeMenu = menu;
 }
 
@@ -4326,6 +4414,31 @@ function wireEvents() {
   document.getElementById("connect-btn-2").addEventListener("click", openSites);
   document.getElementById("sites-close").addEventListener("click", closeSites);
   document.getElementById("site-new").addEventListener("click", newSite);
+  el.sitesList.addEventListener("keydown", onSiteListKey);
+  el.sitesSearch.addEventListener("input", () => {
+    siteFilter = el.sitesSearch.value;
+    renderSites();
+  });
+  el.sitesSearch.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      onSiteListKey(e); // walk the matches without leaving the box
+    } else if (e.key === "Enter") {
+      // Pick the first match, unless one of the matches is already picked.
+      e.preventDefault();
+      const shown = visibleSites();
+      if (shown.length && !shown.some((s) => selectedSiteIds.includes(s.id))) {
+        selectedSiteIds = [shown[0].id];
+        applySiteSelection();
+      }
+    } else if (e.key === "Escape" && el.sitesSearch.value) {
+      // First Escape clears the search; the next one closes the dialog.
+      e.preventDefault();
+      e.stopPropagation();
+      el.sitesSearch.value = "";
+      siteFilter = "";
+      renderSites();
+    }
+  });
   document.getElementById("site-duplicate").addEventListener("click", duplicateSite);
   document.getElementById("site-delete").addEventListener("click", deleteSite);
   document.getElementById("site-import").addEventListener("click", importSites);

@@ -1659,8 +1659,29 @@ body.resizing-col * {
   white-space: nowrap;
 }
 
-.ctx-item:hover {
+.ctx-item:hover,
+.ctx-item.active {
   background: var(--row-hover);
+}
+
+/* Search box at the top of a long menu (the saved-sites dropdown). It stays
+   put while the items scroll under it. */
+.ctx-search {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-bottom: 4px;
+  padding: 6px 9px;
+  font-size: 13px;
+}
+
+.ctx-none {
+  padding: 7px 10px;
+  font-size: 13px;
+  color: var(--faint);
 }
 
 .ctx-item.danger {
@@ -1866,6 +1887,19 @@ body.resizing-col * {
 .site-item .site-host {
   font-size: 11.5px;
   color: var(--muted);
+}
+
+.sites-search {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.sites-list:focus {
+  outline: none;
+}
+
+.sites-list:focus-visible {
+  border-color: var(--accent);
 }
 
 .sites-empty {

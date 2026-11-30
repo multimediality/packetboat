@@ -21,6 +21,8 @@ import {
   isRootPath,
   clampSize,
   nativeDragPoint,
+  matchesQuery,
+  filterSites,
 } from "./util.js";
 
 test("joinPath collapses a trailing separator on the base", () => {
@@ -184,4 +186,27 @@ test("nativeDragPoint scales only positions reported in device pixels", () => {
   assert.deepEqual(nativeDragPoint(pos, 2, false), { x: 1800, y: 800 }); // Retina Mac: already points
   assert.deepEqual(nativeDragPoint(pos, 1, true), { x: 1800, y: 800 });
   assert.deepEqual(nativeDragPoint(pos, 0, true), { x: 1800, y: 800 }); // no usable scale
+});
+
+test("matchesQuery needs every term, in any order and case", () => {
+  assert.ok(matchesQuery("Acme Staging sftp", ""));
+  assert.ok(matchesQuery("Acme Staging sftp", "  "));
+  assert.ok(matchesQuery("Acme Staging sftp", "stag ACME"));
+  assert.ok(!matchesQuery("Acme Staging sftp", "acme prod"));
+  assert.ok(!matchesQuery(undefined, "x"));
+});
+
+test("filterSites searches name, host, protocol, user and cloud bucket", () => {
+  const sites = [
+    { id: "1", name: "Acme live", host: "ftp.acme.test", protocol: "ftp", username: "deploy" },
+    { id: "2", name: "", host: "files.example.test", protocol: "sftp", username: "root" },
+    { id: "3", name: "Backups", protocol: "s3", config: { bucket: "acme-archive" } },
+  ];
+  const ids = (q) => filterSites(sites, q).map((s) => s.id);
+  assert.deepEqual(ids(""), ["1", "2", "3"]);
+  assert.deepEqual(ids("acme"), ["1", "3"]);
+  assert.deepEqual(ids("sftp"), ["2"]);
+  assert.deepEqual(ids("root example"), ["2"]);
+  assert.deepEqual(ids("s3 archive"), ["3"]);
+  assert.deepEqual(ids("nothing"), []);
 });
