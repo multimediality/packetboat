@@ -17,6 +17,7 @@ import {
   newHistory,
   historyPush,
   historyTarget,
+  historyStepTo,
   isRootPath,
   clampSize,
 } from "./util.js";
@@ -556,14 +557,16 @@ function noteNavigation(side, path, histIndex) {
   else historyPush(h, path);
 }
 
-// Step a pane's history: -1 back, +1 forward. No-op at either end.
+// Step a pane's history: -1 back, +1 forward. No-op at either end. With
+// synchronized browsing on, the other pane's history steps along with it (see
+// syncMirror), so Back / Forward keep working from either pane.
 function goHistory(side, delta) {
   const h = paneHistory(side);
   if (!h) return;
   const i = historyTarget(h, delta);
   if (i < 0) return;
-  if (side === "local") navigateLocal(h.stack[i], i);
-  else navigateRemote(h.stack[i], i);
+  if (side === "local") navigateLocal(h.stack[i], i, delta);
+  else navigateRemote(h.stack[i], i, delta);
 }
 
 // The pane a back/forward gesture applies to: the one under the mouse for a
@@ -574,7 +577,9 @@ function paneSideOf(node) {
   return pane.id === "pane-local" ? "local" : "remote";
 }
 
-async function navigateLocal(path, histIndex = null) {
+// `histIndex` / `histDelta` are set when the navigation is a back/forward step:
+// the history entry being moved to, and the direction (-1 / +1).
+async function navigateLocal(path, histIndex = null, histDelta = 0) {
   const tabAtStart = activeTabId;
   setPaneMessage(el.bodyLocal, "Loading…");
   try {
@@ -593,14 +598,14 @@ async function navigateLocal(path, histIndex = null) {
     renderList(el.bodyLocal, entries, "local");
     setStatus(`Local: ${path} — ${entries.length} item${entries.length === 1 ? "" : "s"}`);
     revealInTree("local", path, entries);
-    await syncMirror("local", path);
+    await syncMirror("local", path, histDelta);
   } catch (e) {
     setPaneMessage(el.bodyLocal, `${e}`, true);
     setStatus(`Local: ${e}`, true);
   }
 }
 
-async function navigateRemote(path, histIndex = null) {
+async function navigateRemote(path, histIndex = null, histDelta = 0) {
   if (!state.remote.connected) return;
   // Bind this navigation to the tab it started on, so a listing that finishes
   // after the user switched tabs is discarded rather than applied to (or run
@@ -617,7 +622,7 @@ async function navigateRemote(path, histIndex = null) {
     renderList(el.bodyRemote, entries, "remote");
     log(`Directory listing of ${path} — ${entries.length} item${entries.length === 1 ? "" : "s"}`);
     revealInTree("remote", path, entries);
-    await syncMirror("remote", path);
+    await syncMirror("remote", path, histDelta);
   } catch (e) {
     // The pane stays neutral; the reason (concise) goes to the message log,
     // which mirrors it into the status bar — no verbose error wall, no triplate.
@@ -668,7 +673,11 @@ async function mkdirOnSide(side, path) {
 
 // After navigating one pane, mirror the move to the other (when sync is on for
 // the active connection), prompting to create the directory if it's missing.
-async function syncMirror(fromSide, path) {
+// The mirrored move is recorded in the other pane's history like any visit —
+// except when the original move was a back/forward step (`histDelta`) and the
+// other pane's history holds the counterpart one step the same way: then it
+// steps too, so the two histories stay in lockstep.
+async function syncMirror(fromSide, path, histDelta = 0) {
   if (syncing) return;
   const tab = activeTab();
   if (!tab || !tab.sync || !tab.remote.connected) return;
@@ -694,8 +703,11 @@ async function syncMirror(fromSide, path) {
   }
   syncing = true;
   try {
-    if (otherSide === "remote") await navigateRemote(counterpart);
-    else await navigateLocal(counterpart);
+    const oh = histDelta ? paneHistory(otherSide) : null;
+    const step = oh ? historyStepTo(oh, histDelta, counterpart) : -1;
+    const idx = step >= 0 ? step : null;
+    if (otherSide === "remote") await navigateRemote(counterpart, idx);
+    else await navigateLocal(counterpart, idx);
   } finally {
     syncing = false;
   }

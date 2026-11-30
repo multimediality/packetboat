@@ -137,6 +137,14 @@ export function historyTarget(h, delta) {
   return i >= 0 && i < h.stack.length ? i : -1;
 }
 
+// Like historyTarget, but only when the entry `delta` steps away is `path` —
+// used to step a second history in lockstep with the first (synchronized
+// browsing), falling back to an ordinary visit when the two have diverged.
+export function historyStepTo(h, delta, path) {
+  const i = historyTarget(h, delta);
+  return i >= 0 && h.stack[i] === path ? i : -1;
+}
+
 // Whether a directory path is a filesystem root with no parent to go up to:
 // "/" for POSIX and remote paths, a bare drive ("C:\", "C:") or UNC share
 // root ("\\server\share") on Windows.

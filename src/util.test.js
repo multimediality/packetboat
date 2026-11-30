@@ -17,6 +17,7 @@ import {
   newHistory,
   historyPush,
   historyTarget,
+  historyStepTo,
   isRootPath,
   clampSize,
 } from "./util.js";
@@ -164,4 +165,14 @@ test("clampSize keeps a size in range, minimum winning when max < min", () => {
   assert.equal(clampSize(120, 60, 40), 60); // window too small for both
   assert.equal(clampSize(NaN, 60, 400, 150), 150);
   assert.equal(clampSize(undefined, 0.15, 0.85, 2), 0.85);
+});
+
+test("historyStepTo steps only onto the expected path", () => {
+  const h = newHistory();
+  for (const p of ["/r", "/r/a", "/r/a/b"]) historyPush(h, p);
+  assert.equal(historyStepTo(h, -1, "/r/a"), 1); // in lockstep
+  assert.equal(historyStepTo(h, -1, "/elsewhere"), -1); // diverged
+  assert.equal(historyStepTo(h, 1, "/r/a/b"), -1); // nothing forward
+  h.index = 1;
+  assert.equal(historyStepTo(h, 1, "/r/a/b"), 2);
 });
