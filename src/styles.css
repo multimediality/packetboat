@@ -59,7 +59,18 @@ body {
   background: var(--bg);
   color: var(--text);
   overflow: hidden;
+  /* WKWebView (macOS) only honours the prefixed property; without it a pane
+     drag selects the text under the cursor. */
   user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Text fields stay selectable and editable whatever they inherit (older
+   WebKit applies an inherited `none` to inputs). */
+input,
+textarea {
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .app {
