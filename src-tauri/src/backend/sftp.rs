@@ -9,16 +9,19 @@
 //! session is gone re-establishes it and retries once, the same way the FTP
 //! backend handles a dropped control connection.
 
+use std::pin::Pin;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg};
+use russh_sftp::client::fs::File;
 use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::OpenFlags;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Mutex, RwLock};
 
 use super::{BackendError, BackendKind, BackendResult, Entry, EntryKind, StorageBackend};
@@ -191,6 +194,87 @@ impl SftpBackend {
     }
 }
 
+/// An open remote file whose handle is always closed with an acknowledged
+/// SSH_FXP_CLOSE.
+///
+/// russh-sftp counts open handles against the server's advertised limit
+/// (`limits@openssh.com`, 1020 on a stock OpenSSH) and refuses to open more
+/// once the count reaches it. Only an awaited close — `shutdown()` — takes a
+/// handle off that count: dropping a `File` sends the close but leaves the
+/// count where it was. A download only ever drops its reader, so every file
+/// downloaded used up one slot for good, and the 1021st open on a session
+/// failed with "handle limit reached" — as did every retry, since the session
+/// was still alive. Dropping this wrapper before a shutdown finishes the close
+/// on a background task, so the count comes back down on every path (read to
+/// the end, cancelled, failed).
+struct SftpFile {
+    file: Option<File>,
+    closed: bool,
+}
+
+impl SftpFile {
+    fn new(file: File) -> Self {
+        Self {
+            file: Some(file),
+            closed: false,
+        }
+    }
+
+    fn inner(&mut self) -> Pin<&mut File> {
+        // `file` is only taken in Drop.
+        Pin::new(self.file.as_mut().expect("file present until drop"))
+    }
+}
+
+impl AsyncRead for SftpFile {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.inner().poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SftpFile {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.inner().poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.inner().poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let poll = self.inner().poll_shutdown(cx);
+        if poll.is_ready() {
+            self.closed = true;
+        }
+        poll
+    }
+}
+
+impl Drop for SftpFile {
+    fn drop(&mut self) {
+        if self.closed {
+            return;
+        }
+        let Some(mut file) = self.file.take() else {
+            return;
+        };
+        // Outside a runtime the File's own drop still sends the close.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _ = file.shutdown().await;
+            });
+        }
+    }
+}
+
 /// Open an SSH connection, authenticate, and start the SFTP subsystem.
 async fn open_session(
     config: &SftpConfig,
@@ -301,7 +385,7 @@ impl StorageBackend for SftpBackend {
             s.sftp
                 .open(path.to_string())
                 .await
-                .map(|f| Box::new(f) as Box<dyn AsyncRead + Send + Unpin>)
+                .map(|f| Box::new(SftpFile::new(f)) as Box<dyn AsyncRead + Send + Unpin>)
                 .map_err(BackendError::from)
         )
     }
@@ -313,7 +397,7 @@ impl StorageBackend for SftpBackend {
             s.sftp
                 .create(path.to_string())
                 .await
-                .map(|f| Box::new(f) as Box<dyn AsyncWrite + Send + Unpin>)
+                .map(|f| Box::new(SftpFile::new(f)) as Box<dyn AsyncWrite + Send + Unpin>)
                 .map_err(BackendError::from)
         )
     }
@@ -332,8 +416,12 @@ impl StorageBackend for SftpBackend {
                     .sftp
                     .open_with_flags(path.to_string(), OpenFlags::READ)
                     .await?;
+                // A failed seek drops the bare File: one leaked slot, on a
+                // path that only fails when the link is already gone.
                 file.seek(std::io::SeekFrom::Start(offset)).await?;
-                Ok::<Box<dyn AsyncRead + Send + Unpin>, BackendError>(Box::new(file))
+                Ok::<Box<dyn AsyncRead + Send + Unpin>, BackendError>(Box::new(SftpFile::new(
+                    file,
+                )))
             }
             .await
         )
@@ -346,19 +434,25 @@ impl StorageBackend for SftpBackend {
             s.sftp
                 .open_with_flags(path.to_string(), OpenFlags::WRITE | OpenFlags::APPEND)
                 .await
-                .map(|f| Box::new(f) as Box<dyn AsyncWrite + Send + Unpin>)
+                .map(|f| Box::new(SftpFile::new(f)) as Box<dyn AsyncWrite + Send + Unpin>)
                 .map_err(BackendError::from)
         )
     }
 
     async fn read_file(&self, path: &str) -> BackendResult<Vec<u8>> {
+        // Not sftp.read(): it drops its File without an acknowledged close,
+        // which leaks a slot of the handle count (see `SftpFile`).
         with_reconnect!(
             self,
             s,
-            s.sftp
-                .read(path.to_string())
-                .await
-                .map_err(BackendError::from)
+            async {
+                let mut file = SftpFile::new(s.sftp.open(path.to_string()).await?);
+                let mut data = Vec::new();
+                file.read_to_end(&mut data).await?;
+                file.shutdown().await?;
+                Ok::<Vec<u8>, BackendError>(data)
+            }
+            .await
         )
     }
 
@@ -371,7 +465,7 @@ impl StorageBackend for SftpBackend {
             self,
             s,
             async {
-                let mut file = s.sftp.create(path.to_string()).await?;
+                let mut file = SftpFile::new(s.sftp.create(path.to_string()).await?);
                 file.write_all(data).await?;
                 file.shutdown().await?;
                 Ok::<(), BackendError>(())
@@ -640,8 +734,151 @@ fn save_known_hosts(path: &std::path::Path, hosts: &std::collections::HashMap<St
 
 #[cfg(test)]
 mod tests {
-    use super::{is_sftp_conn_error, join_path};
+    use super::{is_sftp_conn_error, join_path, SftpFile};
     use crate::backend::BackendError;
+    use russh_sftp::client::SftpSession;
+    use russh_sftp::extensions::{LimitsExtension, LIMITS};
+    use russh_sftp::protocol::{
+        Data, ExtendedReply, FileAttributes, Handle, OpenFlags, Packet, Status, StatusCode, Version,
+    };
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+
+    /// The server's open-handle limit in the tests below.
+    const HANDLE_LIMIT: u64 = 4;
+
+    /// A minimal in-memory SFTP server: every file holds "hello", and it
+    /// advertises `limits@openssh.com` with a small open-handle limit.
+    struct TinyServer;
+
+    impl russh_sftp::server::Handler for TinyServer {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> Self::Error {
+            StatusCode::OpUnsupported
+        }
+
+        async fn init(
+            &mut self,
+            _version: u32,
+            _extensions: HashMap<String, String>,
+        ) -> Result<Version, Self::Error> {
+            let mut version = Version::new();
+            version.extensions.insert(LIMITS.into(), "1".into());
+            Ok(version)
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            _filename: String,
+            _pflags: OpenFlags,
+            _attrs: FileAttributes,
+        ) -> Result<Handle, Self::Error> {
+            Ok(Handle {
+                id,
+                handle: format!("h{id}"),
+            })
+        }
+
+        async fn close(&mut self, id: u32, _handle: String) -> Result<Status, Self::Error> {
+            Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "Ok".into(),
+                language_tag: "en-US".into(),
+            })
+        }
+
+        async fn read(
+            &mut self,
+            id: u32,
+            _handle: String,
+            offset: u64,
+            _len: u32,
+        ) -> Result<Data, Self::Error> {
+            if offset > 0 {
+                return Err(StatusCode::Eof);
+            }
+            Ok(Data {
+                id,
+                data: b"hello".to_vec(),
+            })
+        }
+
+        async fn extended(
+            &mut self,
+            id: u32,
+            request: String,
+            _data: Vec<u8>,
+        ) -> Result<Packet, Self::Error> {
+            if request != LIMITS {
+                return Err(StatusCode::OpUnsupported);
+            }
+            let limits = LimitsExtension {
+                max_packet_len: 0,
+                max_read_len: 0,
+                max_write_len: 0,
+                max_open_handles: HANDLE_LIMIT,
+            };
+            let data = russh_sftp::ser::to_bytes(&limits).map_err(|_| StatusCode::Failure)?;
+            Ok(Packet::ExtendedReply(ExtendedReply {
+                id,
+                data: data.to_vec(),
+            }))
+        }
+    }
+
+    async fn tiny_session() -> SftpSession {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(server, TinyServer).await;
+        SftpSession::new(client).await.expect("sftp init")
+    }
+
+    /// Open `name`, waiting out closes still in flight (a dropped `SftpFile`
+    /// finishes its close on a background task). A leaked handle never frees
+    /// up, so this still fails once the count is truly stuck at the limit.
+    async fn open_soon(sftp: &SftpSession, name: &str) -> Option<russh_sftp::client::fs::File> {
+        for _ in 0..200 {
+            if let Ok(file) = sftp.open(name).await {
+                return Some(file);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        None
+    }
+
+    // The bug this guards against: a folder download failed at file 1021 with
+    // "handle limit reached", because a reader that is only dropped never
+    // gave its slot back.
+    #[tokio::test]
+    async fn dropped_readers_give_their_handle_back() {
+        let sftp = tiny_session().await;
+        for i in 0..(HANDLE_LIMIT * 10) {
+            let file = open_soon(&sftp, "f")
+                .await
+                .unwrap_or_else(|| panic!("open {i} hit the handle limit"));
+            let mut reader = SftpFile::new(file);
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"hello");
+            // Dropped without shutdown, exactly as the transfer engine does.
+        }
+    }
+
+    // Pins the library behaviour the wrapper exists for. If this starts
+    // failing, russh-sftp's own drop returns the slot and `SftpFile` can go.
+    #[tokio::test]
+    async fn bare_file_drop_leaks_the_handle_count() {
+        let sftp = tiny_session().await;
+        for _ in 0..HANDLE_LIMIT {
+            drop(sftp.open("f").await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let err = sftp.open("f").await.err().expect("limit should be hit");
+        assert!(err.to_string().to_lowercase().contains("handle limit"));
+    }
 
     #[test]
     fn dead_link_errors_trigger_reconnect() {
