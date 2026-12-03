@@ -23,6 +23,7 @@ import {
   nativeDragPoint,
   matchesQuery,
   filterSites,
+  treeAncestors,
 } from "./util.js";
 
 test("joinPath collapses a trailing separator on the base", () => {
@@ -209,4 +210,25 @@ test("filterSites searches name, host, protocol, user and cloud bucket", () => {
   assert.deepEqual(ids("root example"), ["2"]);
   assert.deepEqual(ids("s3 archive"), ["3"]);
   assert.deepEqual(ids("nothing"), []);
+});
+
+test("treeAncestors walks from the deepest root holding the path", () => {
+  assert.deepEqual(treeAncestors("/var/www/site", ["/"]), ["/", "/var", "/var/www"]);
+  assert.deepEqual(treeAncestors("/var", ["/"]), ["/"]);
+  assert.deepEqual(treeAncestors("/", ["/"]), []);
+  // A mounted volume or cloud folder is a root of its own, inside "/".
+  const mac = ["/Users/me", "/", "/Volumes/Backup", "/Users/me/Library/CloudStorage/GoogleDrive-x"];
+  assert.deepEqual(treeAncestors("/Volumes/Backup/a/b", mac), ["/Volumes/Backup", "/Volumes/Backup/a"]);
+  assert.deepEqual(treeAncestors("/Volumes/Backup", mac), []);
+  assert.deepEqual(treeAncestors("/Users/me/Docs", mac), ["/Users/me"]);
+  assert.deepEqual(
+    treeAncestors("/Users/me/Library/CloudStorage/GoogleDrive-x/My Drive", mac),
+    ["/Users/me/Library/CloudStorage/GoogleDrive-x"],
+  );
+  assert.deepEqual(treeAncestors("/Users/meagan/x", mac), ["/", "/Users", "/Users/meagan"]);
+  // Windows drives, any slash direction or drive-letter case.
+  assert.deepEqual(treeAncestors("C:\\Users\\me\\Docs", ["C:\\", "D:\\"]), ["C:\\", "C:\\Users", "C:\\Users\\me"]);
+  assert.deepEqual(treeAncestors("c:/Users/me", ["C:\\"]), ["C:\\", "C:\\Users"]);
+  assert.deepEqual(treeAncestors("C:\\", ["C:\\"]), []);
+  assert.deepEqual(treeAncestors("E:\\x\\y", ["C:\\"]), []);
 });

@@ -196,3 +196,35 @@ export function siteSearchText(site) {
 export function filterSites(sites, query) {
   return sites.filter((site) => matchesQuery(siteSearchText(site), query));
 }
+
+// The tree nodes to expand so `path` shows: from the root that holds it down to
+// its parent. `roots` are the tree's top-level paths, which may nest (on macOS
+// "/" and a volume or cloud folder inside it); the deepest one holding `path`
+// wins, so a folder on a mounted volume opens under that volume. Works for
+// POSIX and Windows drive paths; none when no root holds the path.
+export function treeAncestors(path, roots) {
+  const windows = /^[A-Za-z]:/.test(path);
+  const sep = windows ? "\\" : "/";
+  const norm = (p) => {
+    const s = windows ? p.replace(/\//g, "\\") : p;
+    return s.replace(/[\\/]+$/, "");
+  };
+  const key = (p) => (windows ? norm(p).toLowerCase() : norm(p));
+  const target = key(path);
+  let root = null;
+  for (const r of roots) {
+    const k = key(r);
+    if (target !== k && !target.startsWith(k + sep)) continue;
+    if (root === null || k.length > key(root).length) root = r;
+  }
+  if (root === null || key(root) === target) return [];
+  const base = norm(root);
+  const rest = norm(path).slice(base.length).split(sep).filter(Boolean);
+  const res = [root];
+  let cur = base;
+  for (let i = 0; i < rest.length - 1; i++) {
+    cur += sep + rest[i];
+    res.push(cur);
+  }
+  return res;
+}

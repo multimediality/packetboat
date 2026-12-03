@@ -449,22 +449,129 @@ fn local_parent(path: String) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// Root nodes for the local directory tree: drive letters on Windows, `/`
-/// elsewhere.
+/// A top-level node of the local directory tree.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct LocalRoot {
+    path: String,
+    name: String,
+}
+
+impl LocalRoot {
+    fn new(path: &std::path::Path, name: impl Into<String>) -> Self {
+        Self {
+            path: path.to_string_lossy().into_owned(),
+            name: name.into(),
+        }
+    }
+}
+
+/// The visible sub-directories of `parent`, sorted by name. A missing or
+/// unreadable parent gives none. Symlinks to directories count (macOS lists
+/// some volumes that way).
+#[cfg_attr(windows, allow(dead_code))]
+fn subdirs(parent: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(read) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<_> = read
+        .filter_map(|e| e.ok())
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+/// A readable name for a folder in `~/Library/CloudStorage`, which macOS names
+/// `<Provider>-<account>`: "GoogleDrive-me@example.com" becomes
+/// "Google Drive (me@example.com)".
+#[cfg_attr(windows, allow(dead_code))]
+fn cloud_storage_label(folder: &str) -> String {
+    let (provider, account) = match folder.split_once('-') {
+        Some((p, a)) => (p, a.trim()),
+        None => (folder, ""),
+    };
+    let provider = match provider {
+        "GoogleDrive" => "Google Drive",
+        "OneDrive" => "OneDrive",
+        "Dropbox" => "Dropbox",
+        "Box" => "Box",
+        "ProtonDrive" => "Proton Drive",
+        other => other,
+    };
+    if account.is_empty() {
+        provider.to_string()
+    } else {
+        format!("{provider} ({account})")
+    }
+}
+
+/// Root nodes for the local directory tree: drive letters on Windows; on
+/// macOS and Linux the home folder, `/`, and whatever is mounted — cloud
+/// storage folders (Google Drive, OneDrive, iCloud Drive…) and volumes — since
+/// those sit at paths nobody would think to browse to.
 #[tauri::command]
-fn local_roots() -> Vec<String> {
+fn local_roots() -> Vec<LocalRoot> {
     #[cfg(windows)]
     {
         (b'A'..=b'Z')
             .filter_map(|c| {
                 let drive = format!("{}:\\", c as char);
-                std::path::Path::new(&drive).exists().then_some(drive)
+                std::path::Path::new(&drive)
+                    .exists()
+                    .then(|| LocalRoot::new(std::path::Path::new(&drive), format!("{}:", c as char)))
             })
             .collect()
     }
     #[cfg(not(windows))]
     {
-        vec!["/".to_string()]
+        use std::path::Path;
+        let name_of = |p: &Path| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let mut roots = Vec::new();
+        let home = dirs::home_dir();
+        if let Some(home) = &home {
+            roots.push(LocalRoot::new(home, "Home"));
+        }
+        roots.push(LocalRoot::new(Path::new("/"), "/"));
+        if cfg!(target_os = "macos") {
+            if let Some(home) = &home {
+                let icloud = home.join("Library/Mobile Documents/com~apple~CloudDocs");
+                if icloud.is_dir() {
+                    roots.push(LocalRoot::new(&icloud, "iCloud Drive"));
+                }
+                for dir in subdirs(&home.join("Library/CloudStorage")) {
+                    let label = cloud_storage_label(&name_of(&dir));
+                    roots.push(LocalRoot::new(&dir, label));
+                }
+            }
+            for dir in subdirs(Path::new("/Volumes")) {
+                // The startup disk appears in /Volumes as a link back to "/".
+                if std::fs::canonicalize(&dir).is_ok_and(|p| p == Path::new("/")) {
+                    continue;
+                }
+                roots.push(LocalRoot::new(&dir, name_of(&dir)));
+            }
+        } else {
+            let user = home.as_deref().map(name_of).unwrap_or_default();
+            let mut parents = vec![Path::new("/mnt").to_path_buf()];
+            if !user.is_empty() {
+                parents.insert(0, Path::new("/media").join(&user));
+                parents.insert(0, Path::new("/run/media").join(&user));
+            }
+            for parent in parents {
+                for dir in subdirs(&parent) {
+                    roots.push(LocalRoot::new(&dir, name_of(&dir)));
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        roots.retain(|r| seen.insert(r.path.clone()));
+        roots
     }
 }
 
@@ -1163,6 +1270,34 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cloud_storage_label_names_the_provider_and_account() {
+        assert_eq!(
+            cloud_storage_label("GoogleDrive-me@example.com"),
+            "Google Drive (me@example.com)"
+        );
+        assert_eq!(cloud_storage_label("OneDrive-Personal"), "OneDrive (Personal)");
+        assert_eq!(cloud_storage_label("Dropbox"), "Dropbox");
+        assert_eq!(cloud_storage_label("Acme-team-a"), "Acme (team-a)");
+    }
+
+    #[test]
+    fn subdirs_lists_visible_directories_in_order() {
+        let base = std::env::temp_dir().join(format!("packetboat-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for dir in ["Zeta", "Alpha", ".hidden"] {
+            std::fs::create_dir_all(base.join(dir)).unwrap();
+        }
+        std::fs::write(base.join("file.txt"), b"x").unwrap();
+        let names: Vec<String> = subdirs(&base)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["Alpha", "Zeta"]);
+        assert!(subdirs(&base.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn op_reference_strips_1password_quotes_and_whitespace() {

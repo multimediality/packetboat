@@ -24,6 +24,7 @@ import {
   matchesQuery,
   filterSites,
   siteSearchText,
+  treeAncestors,
 } from "./util.js";
 
 // Guard the Tauri API so the shell still renders outside a Tauri window
@@ -886,8 +887,11 @@ async function loadTreeRoots(side) {
   st.children = new Map();
   st.selected = null;
   if (side === "local") {
+    // Each local root comes with a display name ("C:", "Home", "Google Drive…").
     try {
-      st.roots = await invoke("local_roots");
+      const roots = await invoke("local_roots");
+      st.roots = roots.map((r) => r.path);
+      localRootNames = new Map(roots.map((r) => [r.path, r.name]));
     } catch (_) {
       st.roots = [];
     }
@@ -931,8 +935,10 @@ async function toggleTreeNode(side, path) {
   renderTree(side);
 }
 
+let localRootNames = new Map(); // local root path -> display name
+
 function rootLabel(side, path) {
-  return side === "local" ? path.replace(/\\$/, "") : path; // "C:\" -> "C:"
+  return (side === "local" && localRootNames.get(path)) || path;
 }
 
 function makeTreeRow(side, node, level) {
@@ -993,29 +999,6 @@ function renderTree(side) {
   container.appendChild(frag);
 }
 
-// Ancestor directory paths (root → parent) for `path`, for the side's path style.
-function ancestorPaths(side, path) {
-  if (side === "remote") {
-    const parts = path.split("/").filter(Boolean);
-    const res = ["/"];
-    let cur = "";
-    for (let i = 0; i < parts.length - 1; i++) {
-      cur += "/" + parts[i];
-      res.push(cur);
-    }
-    return res;
-  }
-  const parts = path.replace(/\//g, "\\").split("\\").filter(Boolean);
-  if (parts.length === 0) return [];
-  const res = [parts[0] + "\\"]; // drive root, e.g. "C:\"
-  let cur = parts[0];
-  for (let i = 1; i < parts.length - 1; i++) {
-    cur += "\\" + parts[i];
-    res.push(cur);
-  }
-  return res;
-}
-
 // Expand the tree down to `path` and select it, keeping it in sync with the list.
 async function revealInTree(side, path, entries) {
   const st = tree[side];
@@ -1025,7 +1008,7 @@ async function revealInTree(side, path, entries) {
   // subfolders show (the tree follows the list).
   if (entries) st.children.set(path, dirsFrom(entries));
   st.expanded.add(path);
-  for (const a of ancestorPaths(side, path)) {
+  for (const a of treeAncestors(path, st.roots)) {
     st.expanded.add(a);
     if (!st.children.has(a)) await loadTreeChildren(side, a);
   }
