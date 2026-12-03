@@ -228,3 +228,20 @@ export function treeAncestors(path, roots) {
   }
   return res;
 }
+
+// Which live connection a retried transfer should run on. Every connect gets
+// a new id, so a transfer that failed on a connection since closed would be
+// refused ("not connected") even after reconnecting to the same server.
+// `tabs` are the open connections as { id, origin }, `closedOrigins` maps a
+// closed connection's id to its origin (server + account), and `activeId` is
+// the tab in front. Returns `connId` while it is still open; otherwise an open
+// connection to the same origin (the active one when several match); null
+// when there is none.
+export function retargetConnection(connId, tabs, closedOrigins, activeId) {
+  if (tabs.some((t) => t.id === connId)) return connId;
+  const origin = closedOrigins.get(connId);
+  if (!origin) return null;
+  const same = tabs.filter((t) => t.origin === origin);
+  if (same.length === 0) return null;
+  return (same.find((t) => t.id === activeId) || same[0]).id;
+}

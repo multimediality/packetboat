@@ -24,6 +24,7 @@ import {
   matchesQuery,
   filterSites,
   treeAncestors,
+  retargetConnection,
 } from "./util.js";
 
 test("joinPath collapses a trailing separator on the base", () => {
@@ -231,4 +232,26 @@ test("treeAncestors walks from the deepest root holding the path", () => {
   assert.deepEqual(treeAncestors("c:/Users/me", ["C:\\"]), ["C:\\", "C:\\Users"]);
   assert.deepEqual(treeAncestors("C:\\", ["C:\\"]), []);
   assert.deepEqual(treeAncestors("E:\\x\\y", ["C:\\"]), []);
+});
+
+test("retargetConnection moves a retry to the reconnected server", () => {
+  const closed = new Map([
+    [1, "sftp|example.com|22|me"],
+    [2, "ftp|other.net|21|me"],
+  ]);
+  const tabs = [
+    { id: 3, origin: "sftp|example.com|22|me" },
+    { id: 4, origin: "sftp|example.com|22|me" },
+    { id: 5, origin: "sftp|example.com|22|someone-else" },
+  ];
+  // Still open: unchanged.
+  assert.equal(retargetConnection(3, tabs, closed, 4), 3);
+  // Closed and reconnected: the active match wins, else the first.
+  assert.equal(retargetConnection(1, tabs, closed, 4), 4);
+  assert.equal(retargetConnection(1, tabs, closed, 5), 3);
+  // Same host under another account is a different origin.
+  assert.equal(retargetConnection(1, [tabs[2]], closed, 5), null);
+  // No open connection to that server, or an id never seen.
+  assert.equal(retargetConnection(2, tabs, closed, 3), null);
+  assert.equal(retargetConnection(9, tabs, closed, 3), null);
 });

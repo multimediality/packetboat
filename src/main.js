@@ -25,6 +25,7 @@ import {
   filterSites,
   siteSearchText,
   treeAncestors,
+  retargetConnection,
 } from "./util.js";
 
 // Guard the Tauri API so the shell still renders outside a Tauri window
@@ -1090,7 +1091,14 @@ async function restoreTabPanes(tab) {
 
 // `at` is the tab-bar position to insert at (a connection that replaces the
 // current one takes over its slot); by default the tab goes on the end.
-function addTab(id, label, cloud = false, proto = "", at = -1) {
+// Closed connections' origins by id, so a transfer that failed on one can be
+// retried on a new connection to the same server (see `requeueTransfer`).
+const closedOrigins = new Map();
+// The saved site each closed connection came from (none for Quick Connect), so
+// a retry can reopen it.
+const closedSiteIds = new Map();
+
+function addTab(id, label, cloud = false, proto = "", at = -1, origin = "", siteId = null) {
   // `cloud` marks object-store backends (S3/B2/WebDAV) which can't resume
   // uploads (no append) — used to hide that option in the conflict prompt.
   // `proto` is the connect protocol ("sftp" / "ftp" / a cloud service) — SFTP
@@ -1102,6 +1110,8 @@ function addTab(id, label, cloud = false, proto = "", at = -1) {
     label,
     cloud,
     proto,
+    origin,
+    siteId,
     remote: { path: null, connected: true },
     tree: freshTree(),
     localPath: state.local.path,
@@ -1120,6 +1130,9 @@ async function closeTab(id) {
     /* ignore */
   }
   log("Disconnected");
+  const closing = tabs.find((t) => t.id === id);
+  if (closing && closing.origin) closedOrigins.set(id, closing.origin);
+  if (closing && closing.siteId) closedSiteIds.set(id, closing.siteId);
   tabs = tabs.filter((t) => t.id !== id);
   if (activeTabId === id) activateTab(tabs.length ? tabs[tabs.length - 1].id : null, true);
   else renderTabs();
@@ -1221,6 +1234,8 @@ async function doConnectWith({
   localDir,
   remoteDir,
   sync,
+  siteId,
+  newTab,
 }) {
   const cloud = !!service;
   if (!cloud) {
@@ -1236,8 +1251,10 @@ async function doConnectWith({
   // Already connected? Honor the "when already connected" setting. A replaced
   // connection's tab position is kept for the new one (`replaceAt`), so
   // "replace" really reuses the current tab instead of opening one at the end.
+  // `newTab` (a retry reopening its server) always adds a tab: it must not
+  // close whatever is in front, or ask.
   let replaceAt = -1;
-  if (tabs.length > 0) {
+  if (tabs.length > 0 && !newTab) {
     let action = settings.onConnect;
     if (action === "ask") {
       const choice = await askConnectBehavior();
@@ -1315,7 +1332,20 @@ async function doConnectWith({
         if (result.certPrompt) throw new Error("certificate still not trusted");
       }
     }
-    addTab(result.id, label || (cloud ? target : `${username || "anonymous"}@${host}`), cloud, protocol, replaceAt);
+    // What makes two connections "the same server": protocol, host, port and
+    // account (for cloud, the service and where it points).
+    const origin = cloud
+      ? [service, config?.bucket, config?.endpoint, config?.root].map((v) => v || "").join("|")
+      : [protocol, host, port, username].map((v) => v ?? "").join("|");
+    addTab(
+      result.id,
+      label || (cloud ? target : `${username || "anonymous"}@${host}`),
+      cloud,
+      protocol,
+      replaceAt,
+      origin,
+      siteId || null,
+    );
     log(`Connected to ${target}`, "success");
     await loadTreeRoots("remote");
     await navigateRemote(await resolveStartDir(result.id, remoteDir, result.home));
@@ -1495,7 +1525,7 @@ function updateProtocolFields(values) {
 
 // Resolve any missing required secrets (keychain, then prompt) and open a cloud
 // connection.
-async function connectCloud(service, config, label, siteId, dirs = {}) {
+async function connectCloud(service, config, label, siteId, dirs = {}, newTab = false) {
   const def = CLOUD_SERVICES[service];
   for (const f of def.fields) {
     if (config[f.key] || !f.secret) continue;
@@ -1523,6 +1553,8 @@ async function connectCloud(service, config, label, siteId, dirs = {}) {
     localDir: dirs.localDir,
     remoteDir: dirs.remoteDir,
     sync: dirs.sync,
+    siteId,
+    newTab,
   });
 }
 
@@ -2524,6 +2556,7 @@ async function connectUsing({
   localDir,
   remoteDir,
   sync,
+  newTab,
 }) {
   let user = username;
   let pw = password || "";
@@ -2590,6 +2623,8 @@ async function connectUsing({
     localDir,
     remoteDir,
     sync,
+    siteId,
+    newTab,
   });
 }
 
@@ -2703,16 +2738,18 @@ async function connectSite() {
 }
 
 // Connect directly to a saved site (from the quick-connect dropdown), pulling
-// the password from the keychain when saved.
-async function connectFromMenu(site) {
+// the password from the keychain when saved. `forRetry` is a retry reopening
+// the site its transfers failed on: always a new tab, and the local pane stays
+// where the user has it.
+async function connectFromMenu(site, { forRetry = false } = {}) {
   const dirs = {
-    localDir: site.local_dir || "",
+    localDir: forRetry ? "" : site.local_dir || "",
     remoteDir: site.remote_dir || "",
-    sync: !!site.sync_browsing,
+    sync: !forRetry && !!site.sync_browsing,
   };
   if (isCloud(site.protocol)) {
     const label = site.name || CLOUD_SERVICES[site.protocol].label;
-    await connectCloud(site.protocol, { ...(site.config || {}) }, label, site.id, dirs);
+    await connectCloud(site.protocol, { ...(site.config || {}) }, label, site.id, dirs, forRetry);
     return;
   }
   await connectUsing({
@@ -2730,6 +2767,7 @@ async function connectFromMenu(site) {
     passive: site.passive,
     siteId: site.id,
     ...dirs,
+    newTab: forRetry,
   });
 }
 
@@ -3576,11 +3614,48 @@ async function cancelTransfer(id) {
 
 // Re-enqueue one failed/cancelled transfer: queue the same request again (a
 // fresh row arrives via the queued event), then drop the old row + record.
-// The old row stays if the request can't be queued (e.g. its connection was
-// closed), so the failure isn't silently lost. Returns whether it was re-queued.
-async function requeueTransfer(id) {
-  const request = transferRequests.get(id);
+// Reconnects in flight for a retry, by the closed connection's id, so several
+// rows retried at once share one connect.
+const retryReconnects = new Map();
+
+// Reopen the saved site a closed connection came from and return the new
+// connection's id, or null (Quick Connect, a site since deleted or pointed
+// elsewhere, a failed or cancelled connect). `tried` holds the connections
+// already attempted in this retry, so "Retry all" asks at most once per server.
+async function reconnectForRetry(connId, tried) {
+  if (retryReconnects.has(connId)) return retryReconnects.get(connId);
+  if (tried.has(connId)) return null;
+  tried.add(connId);
+  const site = sites.find((s) => s.id === closedSiteIds.get(connId));
+  if (!site) return null;
+  const attempt = (async () => {
+    log(`Reconnecting to ${site.name || site.host || site.protocol} to retry…`);
+    await connectFromMenu(site, { forRetry: true });
+    return retargetConnection(connId, tabs, closedOrigins, activeTabId);
+  })();
+  retryReconnects.set(connId, attempt);
+  try {
+    return await attempt;
+  } finally {
+    retryReconnects.delete(connId);
+  }
+}
+
+// A transfer whose connection was closed moves to an open connection to the
+// same server, since reconnecting gives a new connection id; with none open,
+// its saved site is reconnected first. The old row stays if the request can't
+// be queued (no connection and no way to make one), so the failure isn't
+// silently lost. Returns whether it was re-queued.
+async function requeueTransfer(id, tried = new Set()) {
+  let request = transferRequests.get(id);
   if (!request) return false;
+  let connId = retargetConnection(request.connection_id, tabs, closedOrigins, activeTabId);
+  if (connId == null) connId = await reconnectForRetry(request.connection_id, tried);
+  if (connId == null) {
+    setStatus("Retry: that server is no longer connected. Reconnect to it, then retry.", true);
+    return false;
+  }
+  if (connId !== request.connection_id) request = { ...request, connection_id: connId };
   const it = queue.get(id);
   if (it && it.retrying) return false; // a second click while the first is in flight
   if (it) it.retrying = true;
@@ -3609,8 +3684,9 @@ async function retryTransfer(id) {
 async function retryAllFailed() {
   const ids = [...queue].filter(([, it]) => it.row.dataset.status === "failed").map(([id]) => id);
   let n = 0;
+  const tried = new Set();
   for (const id of ids) {
-    if (await requeueTransfer(id)) n += 1;
+    if (await requeueTransfer(id, tried)) n += 1;
   }
   updateQueueCounts();
   if (n > 0) {
