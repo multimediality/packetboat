@@ -2,6 +2,7 @@
 //! invokes, and the wiring between them and the storage backends.
 
 mod backend;
+mod drops;
 #[cfg(windows)]
 mod toast;
 mod transfer;
@@ -87,6 +88,8 @@ struct AppState {
     /// Cancel flags for running [`list_tree`] walks, keyed by the caller's
     /// walk id — set via [`cancel_tree`] when a folder transfer is abandoned.
     tree_cancels: StdMutex<HashMap<u64, Arc<AtomicBool>>>,
+    /// Items claimed from archive-manager drags (see [`drops`]).
+    drops: Arc<drops::DropStage>,
 }
 
 /// Result of opening a connection: its id (the tab/connection handle) and the
@@ -597,16 +600,31 @@ fn set_transfer_limits(state: State<'_, AppState>, max: usize, downloads: usize,
     state.transfers.set_limits(max, downloads, uploads, sftp);
 }
 
+/// A dropped item: an ordinary local entry, plus whether it was dragged out of
+/// an archive manager and now lives in our staging folder (see [`drops`]).
+#[derive(Serialize)]
+struct DroppedEntry {
+    #[serde(flatten)]
+    entry: Entry,
+    staged: bool,
+}
+
 /// Describe local paths dropped onto the window from the OS file manager.
 /// Native drag-drop hands the frontend real paths (not file contents), so each
 /// one becomes an ordinary local entry and rides the transfer engine like a
 /// file picked in the local pane — streaming, progress, resume, cancel.
 /// Paths that can't be read (or have no file name, like a drive root) are
-/// skipped rather than failing the whole drop.
+/// skipped rather than failing the whole drop. An item dragged out of an
+/// archive manager is described where it was moved to when the drop landed
+/// (see [`drops`]), since its original path is already gone, and is marked
+/// `staged` so the frontend can tell it from a file that has a home on disk.
 #[tauri::command]
-async fn stat_local(paths: Vec<String>) -> Vec<Entry> {
+async fn stat_local(state: State<'_, AppState>, paths: Vec<String>) -> Result<Vec<DroppedEntry>, ()> {
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
+        let claimed = state.drops.resolve(&path);
+        let staged = claimed.is_some();
+        let path = claimed.unwrap_or(path);
         let p = std::path::Path::new(&path);
         let Some(name) = p.file_name() else { continue };
         // Follows symlinks: a dropped link transfers what it points at.
@@ -618,19 +636,22 @@ async fn stat_local(paths: Vec<String>) -> Vec<Entry> {
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
-        out.push(Entry {
-            name: name.to_string_lossy().into_owned(),
-            kind: if meta.is_dir() {
-                EntryKind::Dir
-            } else {
-                EntryKind::File
+        out.push(DroppedEntry {
+            entry: Entry {
+                name: name.to_string_lossy().into_owned(),
+                kind: if meta.is_dir() {
+                    EntryKind::Dir
+                } else {
+                    EntryKind::File
+                },
+                size: if meta.is_dir() { 0 } else { meta.len() },
+                modified,
+                path,
             },
-            size: if meta.is_dir() { 0 } else { meta.len() },
-            modified,
-            path,
+            staged,
         });
     }
-    out
+    Ok(out)
 }
 
 // ---- File operations: local ----
@@ -1184,11 +1205,19 @@ pub fn run() {
             let connections: Connections = Arc::new(Mutex::new(HashMap::new()));
             let transfers = TransferManager::start(app.handle().clone(), connections.clone());
             spawn_link_watcher(app.handle().clone(), connections.clone());
+            // Staged archive drops from a run that didn't exit cleanly. Off the
+            // main thread: there may be a lot to delete.
+            let drops = Arc::new(drops::DropStage::new());
+            {
+                let drops = drops.clone();
+                std::thread::spawn(move || drops.sweep_stale());
+            }
             app.manage(AppState {
                 connections,
                 next_id: AtomicU32::new(1),
                 transfers,
                 tree_cancels: StdMutex::new(HashMap::new()),
+                drops: drops.clone(),
             });
             // Register our Windows toast identity (name + icon) up front so the
             // first notification already attributes to Packetboat.
@@ -1204,13 +1233,20 @@ pub fn run() {
             // the window-state plugin above.
             if let Some(window) = app.get_webview_window("main") {
                 let win = window.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                window.on_window_event(move |event| match event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
                         if CLOSE_TO_TRAY.load(Ordering::Relaxed) {
                             api.prevent_close();
                             let _ = win.hide();
                         }
                     }
+                    // Files dragged out of an archive manager are deleted by
+                    // it moments after the drop: take them over right here,
+                    // before the frontend even hears of the drop.
+                    tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                        drops.claim(paths);
+                    }
+                    _ => {}
                 });
                 // The window starts hidden (visible:false in tauri.conf.json) so
                 // the window-state plugin can restore its saved geometry first;
@@ -1263,8 +1299,16 @@ pub fn run() {
             secret_get,
             secret_delete,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while running tauri application")
+        .run(|app, event| {
+            // Staged archive drops only live as long as the run that took them.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(state) = app.try_state::<AppState>() {
+                    state.drops.clear();
+                }
+            }
+        });
 }
 
 #[cfg(test)]

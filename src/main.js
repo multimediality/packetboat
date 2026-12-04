@@ -21,6 +21,8 @@ import {
   isRootPath,
   clampSize,
   nativeDragPoint,
+  transferDirection,
+  planLocalDrop,
   matchesQuery,
   filterSites,
   siteSearchText,
@@ -2905,10 +2907,13 @@ async function resolveConflict(
   connId = activeTabId,
 ) {
   if (batch && batch.aborted) return { proceed: false, abort: true };
+  // Which file-exists setting applies goes by where the file lands: a local
+  // copy lands on the local side, like a download.
+  const kind = direction === "upload" ? "upload" : "download";
   let policy =
     (batch && batch.action) ||
-    sessionConflict[direction] ||
-    (direction === "download" ? settings.conflictDownload : settings.conflictUpload);
+    sessionConflict[kind] ||
+    (kind === "download" ? settings.conflictDownload : settings.conflictUpload);
   if (policy === "overwrite") return { proceed: true, name };
   const dir = await dirEntries(destSide, destDir, connId);
   const target = dir.get(name);
@@ -2917,7 +2922,7 @@ async function resolveConflict(
   // Resume needs an appendable destination: local always is; a remote is unless
   // it's an object store (cloud upload).
   const conn = tabs.find((t) => t.id === connId);
-  const canResume = direction === "download" || !(conn && conn.cloud);
+  const canResume = kind === "download" || !(conn && conn.cloud);
 
   if (policy === "ask") {
     const choice = await promptConflict({ direction, name, destDir, srcSize, srcModified, srcPath, target, canResume, inBatch: !!batch });
@@ -2930,9 +2935,9 @@ async function resolveConflict(
     if (choice.scope === "batch" && batch) {
       batch.action = choice.action; // rest of this folder/drop only
     } else if (choice.scope === "session") {
-      sessionConflict[direction] = choice.action; // this run only, not saved
+      sessionConflict[kind] = choice.action; // this run only, not saved
     } else if (choice.scope === "always") {
-      if (direction === "download") settings.conflictDownload = choice.action;
+      if (kind === "download") settings.conflictDownload = choice.action;
       else settings.conflictUpload = choice.action;
       saveSettings();
     }
@@ -2969,7 +2974,7 @@ async function resolveConflict(
 // cancelled. "batch" is only offered when the transfer is part of one (inBatch).
 function promptConflict({ direction, name, destDir, srcSize, srcModified, srcPath, target, canResume, inBatch }) {
   return new Promise((resolve) => {
-    const srcSideName = direction === "upload" ? "Local (source)" : "Remote (source)";
+    const srcSideName = direction === "download" ? "Remote (source)" : "Local (source)";
     const dstSideName = direction === "upload" ? "Remote (target)" : "Local (target)";
     const targetPath = joinPath(destDir, name);
     // Offer Resume only when the destination is appendable and the partial is
@@ -3041,12 +3046,12 @@ function promptConflict({ direction, name, destDir, srcSize, srcModified, srcPat
 // connection `connId`. `batch` (from a multi-item transfer) shares one conflict
 // answer across its items. Called by transferManyTo, which owns the batch.
 async function transferTo(entry, sourceSide, destSide, destDir, batch, connId) {
-  if (sourceSide === destSide || !destDir) return;
+  const direction = transferDirection(sourceSide, destSide);
+  if (!direction || !destDir) return;
   if (entry.kind === "dir") {
     await transferFolder(entry, sourceSide, destSide, destDir, batch, connId);
     return;
   }
-  const direction = destSide === "remote" ? "upload" : "download";
   // Downloading to Windows: swap characters the local OS forbids in filenames
   // so the file can actually be written (e.g. "a:b?.log" → "a_b_.log").
   const destName = direction === "download" ? sanitizeLocalName(entry.name) : entry.name;
@@ -3079,7 +3084,7 @@ let treeWalkId = 0;
 async function transferFolder(entry, sourceSide, destSide, destDir, batch, connId) {
   batch = batch || {}; // a folder is a batch of its own even when dropped alone
   const gen = stopGeneration; // Stop bumps this — quit queueing when it moves
-  const direction = destSide === "remote" ? "upload" : "download";
+  const direction = transferDirection(sourceSide, destSide);
   log(`Scanning folder ${entry.name}…`);
   // Recreate the destination directory tree as it streams in. entry.name is the
   // new root; the walk lists directories before their children, so parents come
@@ -3109,7 +3114,9 @@ async function transferFolder(entry, sourceSide, destSide, destDir, batch, connI
       w();
     }
   };
-  invoke("list_tree", { side: sourceSide, id: connId, path: entry.path, walkId, onBatch: chan }).catch(
+  // A local copy has no connection (null); the walk's id is only read for a
+  // remote side.
+  invoke("list_tree", { side: sourceSide, id: connId ?? 0, path: entry.path, walkId, onBatch: chan }).catch(
     (e) => chan.onmessage({ event: "error", message: String(e) }),
   );
 
@@ -3139,7 +3146,7 @@ async function transferFolder(entry, sourceSide, destSide, destDir, batch, connI
     if (dirEnts.length > 0) {
       const dirs = dirEnts.map((t) => [joinPath(destRoot, cleanRel(relParent(t.rel))), clean(relName(t.rel))]);
       try {
-        const made = await invoke("mkdir_many", { id: connId, side: destSide, dirs });
+        const made = await invoke("mkdir_many", { id: connId ?? 0, side: destSide, dirs });
         made.forEach((ok, i) => {
           if (ok) conflictCache.set(`${destSide}:${joinPath(dirs[i][0], dirs[i][1])}`, new Map());
         });
@@ -3224,9 +3231,14 @@ function stopAllActivity() {
 // talking to that server even if the user switches tabs while it's still
 // scanning or queueing. (Reading the active tab lazily is what used to send
 // the rest of a batch to whichever tab was in front, failing those transfers.)
+// Local to local is a copy (files dropped from the file manager onto the local
+// pane), which belongs to no connection.
 function transferManyTo(items, srcSide, destSide, destDir, connId = activeTabId) {
-  if (srcSide === destSide || !destDir || items.length === 0) return Promise.resolve();
-  if (connId == null) {
+  const direction = transferDirection(srcSide, destSide);
+  if (!direction || !destDir || items.length === 0) return Promise.resolve();
+  if (direction === "copy") {
+    connId = null;
+  } else if (connId == null) {
     setStatus("Connect to a server before uploading.", true);
     return Promise.resolve();
   }
@@ -3289,8 +3301,9 @@ function nativeDragAt(position) {
   return nativeDragPoint(position, window.devicePixelRatio, localIsWindows);
 }
 
-// While files hover over the window, highlight where they'd land. Only the
-// remote pane takes uploads; the local pane just opens what's dropped on it.
+// While files hover over the window, highlight where they'd land: the remote
+// pane uploads them; the local pane copies in what came out of an archive and
+// opens what's already on disk (which of the two isn't known until the drop).
 function onNativeDragOver(position) {
   if (!position) return;
   const { x, y } = nativeDragAt(position);
@@ -3323,18 +3336,33 @@ async function onNativeDrop(paths, position) {
     return;
   }
   if (target.side === "local") {
-    // Already-local files have nowhere to transfer to: show them instead —
-    // open the dropped folder, or the folder holding the dropped file.
-    const first = entries[0];
-    const dir = first.kind === "dir" ? first.path : await invoke("local_parent", { path: first.path });
-    if (dir) navigateLocal(dir);
+    // Files dragged from the file manager already have a home on disk: show
+    // them instead — open the dropped folder, or the folder holding the
+    // dropped file. Items dragged out of an archive (`staged`) exist nowhere
+    // but our staging folder, so those are copied into the target folder.
+    const extracted = entries.filter((e) => e.staged);
+    if (extracted.length === 0) {
+      const first = entries[0];
+      const dir = first.kind === "dir" ? first.path : await invoke("local_parent", { path: first.path });
+      if (dir) navigateLocal(dir);
+      return;
+    }
+    const plan = planLocalDrop(extracted, target.dir, localIsWindows);
+    for (const e of plan.inside) log(`Can't copy the folder ${e.name} into itself.`, "error");
+    if (plan.same.length > 0) {
+      const n = plan.same.length;
+      log(`${n === 1 ? plan.same[0].name + " is" : n + " items are"} already in ${target.dir}.`);
+      if (plan.copy.length === 0 && state.local.path !== target.dir) navigateLocal(target.dir);
+    }
+    transferManyTo(plan.copy, "local", "local", target.dir, null);
     return;
   }
   transferManyTo(entries, "local", "remote", target.dir, connId);
 }
 
 async function enqueue(direction, src, dstDir, name, size, resumeOffset, connId) {
-  const request = { direction, connection_id: connId, src, dst_dir: dstDir, name, size };
+  // Connection ids start at 1; a local copy has none and sends 0.
+  const request = { direction, connection_id: connId ?? 0, src, dst_dir: dstDir, name, size };
   if (resumeOffset) request.resume_offset = resumeOffset;
   try {
     const id = await invoke("enqueue_transfer", { request });
@@ -3354,7 +3382,8 @@ function onTransferUpdate(u) {
       const it = queue.get(u.id);
       if (it) {
         it.rate = null;
-        log(`${it.direction === "download" ? "Downloading" : "Uploading"} ${it.name}…`);
+        const verb = { download: "Downloading", upload: "Uploading", copy: "Copying" }[it.direction];
+        log(`${verb} ${it.name}…`);
       }
       break;
     }
@@ -3377,14 +3406,15 @@ function onTransferUpdate(u) {
         it.fill.style.width = "100%";
         it.stat.textContent = "Done";
         queueRun.success++;
-        if (it.connectionId != null) queueRun.conns.add(it.connectionId);
+        if (it.connectionId) queueRun.conns.add(it.connectionId);
         setRowStatus(it, "success");
         log(`Transfer complete: ${it.name}`, "success");
         noteRemoteResult(it.connectionId, null);
         // Show the result in the destination pane (debounced so a folder of
         // many files refreshes once, not per file). An upload on a tab that
-        // isn't in front has no visible pane to refresh.
-        if (it.direction === "download") scheduleRefresh("local");
+        // isn't in front has no visible pane to refresh. (A copy lands on the
+        // local side too.)
+        if (it.direction !== "upload") scheduleRefresh("local");
         else if (it.connectionId === activeTabId) scheduleRefresh("remote");
       }
       break;
@@ -3404,7 +3434,7 @@ function onTransferUpdate(u) {
         it.stat.textContent = "Failed";
         it.row.title = u.message;
         queueRun.failed++;
-        if (it.connectionId != null) queueRun.conns.add(it.connectionId);
+        if (it.connectionId) queueRun.conns.add(it.connectionId);
         setRowStatus(it, "failed");
         noteRemoteResult(it.connectionId, u.message);
       }
@@ -3430,6 +3460,11 @@ function joinTransferPath(dir, name, remote) {
 
 function addQueueRow(u) {
   const isDownload = u.direction === "download";
+  // A copy is local on both ends: its row reads source → destination, in the
+  // places an upload shows its local and remote paths.
+  const isCopy = u.direction === "copy";
+  const dirTitle = isCopy ? "Copy" : isDownload ? "Download" : "Upload";
+  const dirGlyph = isCopy ? "→" : isDownload ? "↓" : "↑";
   // The Queued event carries src (remote for downloads, local for uploads) +
   // dst_dir, so we can show the full local and remote paths. Skipped-file rows
   // pass only id/direction/name/size, so guard for missing path data.
@@ -3439,7 +3474,7 @@ function addQueueRow(u) {
       ? joinTransferPath(u.dst_dir, u.name, false)
       : u.src
     : "";
-  const remotePath = hasPaths ? (isDownload ? u.src : joinTransferPath(u.dst_dir, u.name, true)) : "";
+  const remotePath = hasPaths ? (isDownload ? u.src : joinTransferPath(u.dst_dir, u.name, !isCopy)) : "";
   const tab = tabs.find((t) => t.id === u.connection_id);
   const server = tab ? tab.label : "";
 
@@ -3448,7 +3483,7 @@ function addQueueRow(u) {
   row.dataset.status = "active";
   row.innerHTML =
     '<div class="q-head">' +
-    `<span class="q-dir" title="${isDownload ? "Download" : "Upload"}">${isDownload ? "↓" : "↑"}</span>` +
+    `<span class="q-dir" title="${dirTitle}">${dirGlyph}</span>` +
     `<span class="q-name"></span>` +
     `<span class="q-size">${u.size ? formatSize(u.size) : ""}</span>` +
     `<div class="q-bar"><div class="q-fill"></div></div>` +
@@ -3649,7 +3684,11 @@ async function reconnectForRetry(connId, tried) {
 async function requeueTransfer(id, tried = new Set()) {
   let request = transferRequests.get(id);
   if (!request) return false;
-  let connId = retargetConnection(request.connection_id, tabs, closedOrigins, activeTabId);
+  // A local copy uses no connection, so there is none to look for.
+  let connId =
+    request.direction === "copy"
+      ? request.connection_id
+      : retargetConnection(request.connection_id, tabs, closedOrigins, activeTabId);
   if (connId == null) connId = await reconnectForRetry(request.connection_id, tried);
   if (connId == null) {
     setStatus("Retry: that server is no longer connected. Reconnect to it, then retry.", true);

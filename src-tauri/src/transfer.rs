@@ -1,7 +1,9 @@
 //! Transfer engine: a sequential queue that streams files between any two
 //! [`StorageBackend`]s (local <-> remote) and reports progress to the frontend
 //! via Tauri events. Because both panes are backends, "upload" and "download"
-//! are just the same copy loop with the source and destination swapped.
+//! are just the same copy loop with the source and destination swapped, and a
+//! local -> local copy (a drop from the file manager onto the local pane) is
+//! that loop with the local backend at both ends.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -56,6 +58,9 @@ pub enum Direction {
     Download,
     /// Local -> remote.
     Upload,
+    /// Local -> local: files dropped from the file manager onto the local
+    /// pane. Uses no connection.
+    Copy,
 }
 
 /// A transfer the frontend asks for. The destination is given as a directory
@@ -173,10 +178,13 @@ impl Limits {
         }
     }
 
-    fn dir_counters(&self, dir: Direction) -> (&AtomicUsize, &AtomicUsize) {
+    /// The per-direction counter and cap. A local copy has neither: it only
+    /// takes a slot in the general pool.
+    fn dir_counters(&self, dir: Direction) -> Option<(&AtomicUsize, &AtomicUsize)> {
         match dir {
-            Direction::Download => (&self.active_dl, &self.max_dl),
-            Direction::Upload => (&self.active_ul, &self.max_ul),
+            Direction::Download => Some((&self.active_dl, &self.max_dl)),
+            Direction::Upload => Some((&self.active_ul, &self.max_ul)),
+            Direction::Copy => None,
         }
     }
 
@@ -185,19 +193,25 @@ impl Limits {
         if active.load(Ordering::Relaxed) >= max.load(Ordering::Relaxed) {
             return false;
         }
-        let (active, max) = self.dir_counters(dir);
+        let Some((active, max)) = self.dir_counters(dir) else {
+            return true;
+        };
         let m = max.load(Ordering::Relaxed);
         m == 0 || active.load(Ordering::Relaxed) < m
     }
 
     fn acquire(&self, dir: Direction, is_sftp: bool) {
         self.pool(is_sftp).0.fetch_add(1, Ordering::Relaxed);
-        self.dir_counters(dir).0.fetch_add(1, Ordering::Relaxed);
+        if let Some((active, _)) = self.dir_counters(dir) {
+            active.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn release(&self, dir: Direction, is_sftp: bool) {
         self.pool(is_sftp).0.fetch_sub(1, Ordering::Relaxed);
-        self.dir_counters(dir).0.fetch_sub(1, Ordering::Relaxed);
+        if let Some((active, _)) = self.dir_counters(dir) {
+            active.fetch_sub(1, Ordering::Relaxed);
+        }
         self.slot_freed.notify_one();
     }
 }
@@ -387,17 +401,22 @@ async fn run(
     cancel: &StdMutex<HashSet<u64>>,
 ) -> BackendResult<Outcome> {
     let local: Arc<dyn StorageBackend> = Arc::new(LocalBackend);
-    let remote_be = {
-        let guard = connections.lock().await;
-        guard
-            .get(&req.connection_id)
-            .ok_or(BackendError::NotConnected)?
-            .clone()
-    };
-
     let (src_be, dst_be): (Arc<dyn StorageBackend>, Arc<dyn StorageBackend>) = match req.direction {
-        Direction::Download => (remote_be, local),
-        Direction::Upload => (local, remote_be),
+        Direction::Copy => (local.clone(), local),
+        direction => {
+            let remote_be = {
+                let guard = connections.lock().await;
+                guard
+                    .get(&req.connection_id)
+                    .ok_or(BackendError::NotConnected)?
+                    .clone()
+            };
+            if direction == Direction::Download {
+                (remote_be, local)
+            } else {
+                (local, remote_be)
+            }
+        }
     };
 
     // The destination file name must be a single, safe component. On download
@@ -408,12 +427,20 @@ async fn run(
     // Join the destination directory and file name using the destination's
     // path convention (OS-native locally, POSIX remotely).
     let dst = match req.direction {
-        Direction::Download => Path::new(&req.dst_dir)
+        Direction::Download | Direction::Copy => Path::new(&req.dst_dir)
             .join(&req.name)
             .to_string_lossy()
             .into_owned(),
         Direction::Upload => format!("{}/{}", req.dst_dir.trim_end_matches('/'), req.name),
     };
+
+    // Opening the destination truncates it, so a file copied onto itself would
+    // be emptied before a byte of it was read.
+    if req.direction == Direction::Copy && same_local_file(&req.src, &dst).await {
+        return Err(BackendError::Other(
+            "the source and the destination are the same file".into(),
+        ));
+    }
 
     // Resume picks up from the partial destination's length: read the source
     // from that offset and append, rather than re-reading + truncating.
@@ -484,6 +511,15 @@ async fn run(
     Ok(Outcome::Done)
 }
 
+/// Whether two local paths name the same existing file, however each is spelled
+/// (case, short names, links). False when either doesn't exist.
+async fn same_local_file(a: &str, b: &str) -> bool {
+    match (tokio::fs::canonicalize(a).await, tokio::fs::canonicalize(b).await) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Drive an I/O future while staying responsive to cancellation and bailing if
 /// it stalls. Polls the op in short slices: returns `Ok(Some(v))` when it
 /// completes, `Ok(None)` if the user cancelled, or `Err` if it made no progress
@@ -514,8 +550,36 @@ async fn guarded<T>(
 
 #[cfg(test)]
 mod tests {
-    use super::is_retryable;
+    use super::{is_retryable, same_local_file, Direction, TransferRequest};
     use crate::backend::BackendError;
+
+    #[test]
+    fn a_local_copy_request_needs_no_connection() {
+        let req: TransferRequest = serde_json::from_str(
+            r#"{"direction":"copy","src":"/a/x.txt","dst_dir":"/b","name":"x.txt","size":3}"#,
+        )
+        .unwrap();
+        assert_eq!(req.direction, Direction::Copy);
+        assert_eq!(req.connection_id, 0);
+    }
+
+    #[tokio::test]
+    async fn a_file_is_the_same_file_however_its_path_is_spelled() {
+        let dir = std::env::temp_dir().join(format!("packetboat-same-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::write(dir.join("b.txt"), b"x").unwrap();
+
+        let plain = file.to_string_lossy().into_owned();
+        let roundabout = dir.join("sub").join("..").join("a.txt").to_string_lossy().into_owned();
+        assert!(same_local_file(&plain, &roundabout).await);
+        assert!(!same_local_file(&plain, &dir.join("b.txt").to_string_lossy()).await);
+        // A destination that doesn't exist yet can't be the source.
+        assert!(!same_local_file(&plain, &dir.join("new.txt").to_string_lossy()).await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn transient_errors_retry() {

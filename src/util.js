@@ -172,6 +172,36 @@ export function nativeDragPoint(position, scale, physical) {
   return { x: position.x / s, y: position.y / s };
 }
 
+// What moving entries from one side to the other is to the transfer engine:
+// an upload, a download or, local to local (a drop from the file manager onto
+// the local pane), a copy. Null for remote to remote, which isn't supported.
+export function transferDirection(srcSide, destSide) {
+  if (srcSide === "local" && destSide === "local") return "copy";
+  if (srcSide === destSide) return null;
+  return destSide === "remote" ? "upload" : "download";
+}
+
+// Sort the entries dropped onto local folder `destDir` into the ones to `copy`
+// there and the ones that can't be: `same` are already in that folder (a file
+// copied onto itself would be emptied), `inside` are folders that hold the
+// destination (copying one into itself never ends). `windows` compares paths
+// the way Windows does: either separator, any case.
+export function planLocalDrop(entries, destDir, windows) {
+  const sep = windows ? "\\" : "/";
+  const key = (p) =>
+    windows ? p.replace(/\//g, "\\").toLowerCase().replace(/\\+$/, "") : p.replace(/\/+$/, "");
+  const dest = key(destDir);
+  const plan = { copy: [], same: [], inside: [] };
+  for (const entry of entries) {
+    const k = key(entry.path);
+    const parent = k.slice(0, Math.max(0, k.lastIndexOf(sep)));
+    if (parent === dest) plan.same.push(entry);
+    else if (entry.kind === "dir" && (dest === k || dest.startsWith(k + sep))) plan.inside.push(entry);
+    else plan.copy.push(entry);
+  }
+  return plan;
+}
+
 // True when every whitespace-separated term of `query` occurs somewhere in
 // `text`, ignoring case. An empty query matches everything.
 export function matchesQuery(text, query) {

@@ -21,6 +21,8 @@ import {
   isRootPath,
   clampSize,
   nativeDragPoint,
+  transferDirection,
+  planLocalDrop,
   matchesQuery,
   filterSites,
   treeAncestors,
@@ -188,6 +190,37 @@ test("nativeDragPoint scales only positions reported in device pixels", () => {
   assert.deepEqual(nativeDragPoint(pos, 2, false), { x: 1800, y: 800 }); // Retina Mac: already points
   assert.deepEqual(nativeDragPoint(pos, 1, true), { x: 1800, y: 800 });
   assert.deepEqual(nativeDragPoint(pos, 0, true), { x: 1800, y: 800 }); // no usable scale
+});
+
+test("transferDirection names the move between two sides", () => {
+  assert.equal(transferDirection("local", "remote"), "upload");
+  assert.equal(transferDirection("remote", "local"), "download");
+  assert.equal(transferDirection("local", "local"), "copy");
+  assert.equal(transferDirection("remote", "remote"), null);
+});
+
+test("planLocalDrop copies what isn't already there (Windows paths)", () => {
+  const file = { kind: "file", name: "a.txt", path: "C:\\Temp\\drop\\a.txt" };
+  const here = { kind: "file", name: "b.txt", path: "c:/Sites/addons/b.txt" };
+  const folderHere = { kind: "dir", name: "mcp", path: "C:\\Sites\\addons\\mcp" };
+  const plan = planLocalDrop([file, here, folderHere], "C:\\Sites\\Addons\\", true);
+  assert.deepEqual(plan.copy, [file]);
+  assert.deepEqual(plan.same, [here, folderHere]); // case and separators don't matter
+  assert.deepEqual(plan.inside, []);
+});
+
+test("planLocalDrop refuses a folder dropped into itself", () => {
+  const site = { kind: "dir", name: "site", path: "/home/me/site" };
+  const sibling = { kind: "dir", name: "site2", path: "/home/me/site2" };
+  assert.deepEqual(planLocalDrop([site], "/home/me/site", false).inside, [site]);
+  assert.deepEqual(planLocalDrop([site], "/home/me/site/assets/img", false).inside, [site]);
+  // A name that merely starts the same is a different folder.
+  assert.deepEqual(planLocalDrop([sibling], "/home/me/site2x", false).copy, [sibling]);
+  // A file is never "inside" anything, and POSIX paths keep their case.
+  const file = { kind: "file", name: "a", path: "/home/me/a" };
+  assert.deepEqual(planLocalDrop([file], "/home/Me", false).copy, [file]);
+  assert.deepEqual(planLocalDrop([file], "/home/me/", false).same, [file]);
+  assert.deepEqual(planLocalDrop([{ kind: "file", name: "a", path: "/a" }], "/", false).same.length, 1);
 });
 
 test("matchesQuery needs every term, in any order and case", () => {
